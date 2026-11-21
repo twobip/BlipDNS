@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -231,5 +232,38 @@ func TestApplyArgsOmitsAuthPass(t *testing.T) {
 		if a == cfg.AuthPass {
 			t.Fatalf("applyArgs[%d] carries the VRRP password; it must go on stdin", i)
 		}
+	}
+}
+
+// A node whose sudoers predates the HA helper fails the apply with "a password
+// is required" plus read-only /run/sudo/ts noise; the error must name the
+// actual fix instead of leaving the operator to decode sudo's internals.
+func TestExplainSudoDenied(t *testing.T) {
+	// Verbatim stderr shape from a node with a stale sudoers: sudo's ticket
+	// failure comes first, the actual denial last.
+	denied := errors.New("/usr/bin/sudo: sudo: unable to mkdir /run/sudo/ts: Read-only file system sudo: /run/sudo/ts: Read-only file system sudo: a password is required: exit status 1")
+	got := explainSudoDenied(denied)
+	if !errors.Is(got, denied) {
+		t.Fatalf("explainSudoDenied() lost the cause: %v", got)
+	}
+	if !strings.Contains(got.Error(), applyHelperPath) || !strings.Contains(got.Error(), "install-blipd.sh") {
+		t.Fatalf("explainSudoDenied() hint is not actionable: %v", got)
+	}
+
+	// Different sudo failures keep their original text.
+	other := errors.New("/usr/bin/sudo: exit status 1")
+	if got := explainSudoDenied(other); got != other {
+		t.Fatalf("explainSudoDenied() rewrote unrelated error: %v", got)
+	}
+	for _, msg := range []string{
+		"sudo: a password is required: exit status 1",
+		"sudo: blip is not in the sudoers file.  This incident will be reported.",
+	} {
+		if got := explainSudoDenied(errors.New(msg)); !strings.Contains(got.Error(), "NOPASSWD") {
+			t.Fatalf("explainSudoDenied(%q) did not annotate: %v", msg, got)
+		}
+	}
+	if got := explainSudoDenied(nil); got != nil {
+		t.Fatalf("explainSudoDenied(nil) = %v, want nil", got)
 	}
 }

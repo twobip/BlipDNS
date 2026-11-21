@@ -224,6 +224,13 @@ func (m *Manager) ValidateHA() error {
 	if !commandAvailable("keepalived") {
 		return fmt.Errorf("keepalived is not installed; install it first")
 	}
+	// The root helper and its NOPASSWD grant come from install-blipd.sh, not
+	// from a self-update (which replaces only the blipd binary). Fail here so
+	// the controller refuses the whole cluster push instead of applying the
+	// healthy node and reporting a partial apply.
+	if err := ensureHelperInstalled(); err != nil {
+		return err
+	}
 	return m.validateRendered(cfg)
 }
 
@@ -241,6 +248,10 @@ func (m *Manager) ApplyHA() error {
 	}
 	if !commandAvailable("keepalived") {
 		return fmt.Errorf("keepalived is not installed; install it first")
+	}
+	if err := ensureHelperInstalled(); err != nil {
+		m.recordError(err)
+		return err
 	}
 	if err := m.validateRendered(cfg); err != nil {
 		m.recordError(err)
@@ -418,11 +429,50 @@ func applyKeepalived(cfg control.HAConfig) error {
 		return nil
 	}
 	if !strings.Contains(err.Error(), "usage: blipd-keepalived") {
-		return err
+		return explainSudoDenied(err)
 	}
 	log.Printf("ha: WARNING: %s predates stdin secret passing; falling back to legacy argv (auth_pass visible in ps). Re-run the BlipDNS installer to move it off the command line.", applyHelperPath)
 	legacy := append(append([]string{}, args...), cfg.AuthPass)
-	return runCommand("/usr/bin/sudo", append([]string{"-n", applyHelperPath}, legacy...)...)
+	return explainSudoDenied(runCommand("/usr/bin/sudo", append([]string{"-n", applyHelperPath}, legacy...)...))
+}
+
+// ensureHelperInstalled reports a missing root helper before sudo can turn it
+// into an opaque `a password is required`. sudo reports a NOPASSWD mismatch
+// that way for a nonexistent helper too, so the file has to be checked here.
+func ensureHelperInstalled() error {
+	if fi, err := os.Stat(applyHelperPath); err == nil && fi.Mode().IsRegular() {
+		return nil
+	}
+	return fmt.Errorf("the root HA helper %s is missing on this node; re-run scripts/install-blipd.sh on it — a self-update replaces only the blipd binary — then retry", applyHelperPath)
+}
+
+// sudoGrantDeniedMarkers are the sudo diagnostics that mean "no NOPASSWD rule
+// matched this invocation". sudo only opens its timestamp file after deciding a
+// password is needed, so the `unable to mkdir /run/sudo/ts: Read-only file
+// system` noise that follows (blipd runs with ProtectSystem=strict, where /run
+// is read-only) is a symptom, not the cause.
+var sudoGrantDeniedMarkers = []string{
+	"a password is required",
+	"is not in the sudoers file",
+	"is not allowed to execute",
+	"no askpass program specified",
+}
+
+// explainSudoDenied annotates a sudo failure with the operator fix: only
+// install-blipd.sh writes the helper and /etc/sudoers.d/blipd-keepalived, so a
+// node installed before the helper existed keeps failing HA apply after a
+// self-update with no hint about why.
+func explainSudoDenied(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, marker := range sudoGrantDeniedMarkers {
+		if strings.Contains(msg, marker) {
+			return fmt.Errorf("%w (hint: sudo on this node has no NOPASSWD entry for %s — /etc/sudoers.d/blipd-keepalived is missing or overridden; re-run scripts/install-blipd.sh on this node, then retry)", err, applyHelperPath)
+		}
+	}
+	return err
 }
 
 func render(cfg control.HAConfig) string {
