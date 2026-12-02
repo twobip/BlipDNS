@@ -733,15 +733,19 @@ let qState = { action: "", filter: "", inst: "", cached: "", proto: "" };
 // server-side so the total and the pages are consistent.
 let qPage = { offset: 0, total: 0, ended: false, loading: false, rows: [] };
 // Windowing state. Every loaded entry stays in qPage.rows, but only the rows
-// around the viewport are in the DOM: scroll cost grows with the number of rows
-// in the document (~7% dropped frames at 1.7k rows and ~10% at 4k on a Chromium
-// scroll sweep, vs ~2% with the DOM pinned to a few hundred rows). Two spacer
-// <tr>s stand in for the rows above and below the window, so the scrollbar still
-// maps 1:1 to the data. This also keeps the memory/DOM cost flat when the log is
-// "scrolled to the end" and every page has been fetched.
-let qWin = { start: 0, end: 0, rowH: 0, viewH: 0 };
+// around the viewport are in the DOM. Two spacer <tr>s stand in for the rows
+// above and below the window, so the scrollbar still maps 1:1 to the data and
+// memory/DOM cost stays flat when the log is scrolled to the end. The window is
+// moved by swapping its edge rows (slideQueryWindow) instead of being rebuilt,
+// so a scroll frame parses only the one or two rows that entered it. That is the
+// floor: a fresh row costs ~2ms to parse, style and lay out, and scrolling past
+// a row has to render exactly one, so spreading it over frames beats freezing
+// for half a second every few hundred rows.
+let qWin = { start: 0, end: 0, n: 0, rowH: 0, viewH: 0 };
 const QL_PAGE = 200;   // entries fetched per request (the API caps limit at 500)
-const QL_PAD = 140;     // rows kept rendered beyond the viewport on each side
+const QL_PAD = 8;      // rows kept rendered beyond the viewport on each side
+const QL_SLIDE = 32;   // max edge rows to swap before a full rebuild is cheaper
+const QL_PREFETCH = 80; // rows from the loaded end at which the next page loads
 let qScrollRaf = 0;
 
 function queryRowHtml(r, i) {
@@ -781,7 +785,7 @@ async function renderQueries() {
   const sc = $("q-scroller");
   qTip.hide();
   qPage = { offset: 0, total: 0, ended: false, loading: false, rows: [] };
-  qWin.start = 0; qWin.end = 0;
+  qWin.start = 0; qWin.end = 0; qWin.n = 0;
   tb.innerHTML = ""; // drop stale rows from the prior filter
   if (sc) sc.scrollTop = 0;
   propsInstanceOptions();
@@ -807,7 +811,7 @@ async function fetchQueryPage() {
     for (const r of page) qPage.rows.push(r);
     qPage.ended = page.length < QL_PAGE || (qPage.total > 0 && qPage.rows.length >= qPage.total);
     fetched = page.length;
-    paintQueryWindow(true);
+    paintQueryWindow(false);
   } catch (e) {
     $("q-tbody").innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.warn}</div><h4>Query log unavailable</h4><p>${esc(e.message)}</p></div></td></tr>`;
     $("q-count").textContent = "0 entries";
@@ -828,10 +832,12 @@ function paintQueryWindow(force) {
   const tb = $("q-tbody");
   const n = qPage.rows.length;
   if (!n) {
-    if (force) {
+    // Render the empty state once; a paint after an error message leaves it be.
+    if (!tb.firstElementChild || !tb.firstElementChild.classList.contains("empty-row")) {
       tb.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.query}</div><h4>No queries</h4><p>Nothing matched in the last 24 hours.</p></div></td></tr>`;
       $("q-count").textContent = "0 entries";
     }
+    qWin.start = 0; qWin.end = 0; qWin.n = 0;
     return;
   }
   const sc = $("q-scroller");
@@ -843,27 +849,74 @@ function paintQueryWindow(force) {
   const h = qWin.rowH || 48; // until a row is measured, assume ~48px
   const perView = Math.ceil(viewH / h) + 1;
   const first = Math.max(0, Math.floor(scrollTop / h));
-  // Nothing to do while the viewport is still inside the rendered window.
-  if (!force && qWin.end > qWin.start && first >= qWin.start && first + perView <= qWin.end) return;
   const start = Math.max(0, first - QL_PAD);
   const end = Math.min(n, first + perView + QL_PAD);
-  qWin.start = start;
-  qWin.end = end;
-  const top = qWin.rowH ? Math.round(start * qWin.rowH) : 0;
-  const bottom = qWin.rowH ? Math.round((n - end) * qWin.rowH) : 0;
-  let html = top ? queryPadRowHtml(top) : "";
-  for (let i = start; i < end; i++) html += queryRowHtml(qPage.rows[i], i);
-  if (bottom) html += queryPadRowHtml(bottom);
-  tb.innerHTML = html;
+  // Nothing to do while the window already covers this row range and page append.
+  if (!force && start === qWin.start && end === qWin.end && n === qWin.n) return;
   const count = qPage.total > 0 ? qPage.total : n;
   $("q-count").textContent = n + " of " + count + " entries loaded";
-  if (!qWin.rowH) {
-    measureQueryRowHeight(tb);
-    // Re-render once with the real row height so the spacers (and therefore the
-    // scrollbar) cover the whole result set before the first scroll.
-    if (qWin.rowH) return paintQueryWindow(true);
+  // A window move is normally one or two rows (slide); a jump that skips past
+  // the rendered rows is cheaper to rebuild in one parse than to splice.
+  const paged = tb.firstElementChild && tb.firstElementChild.classList.contains("q-pad")
+    && tb.lastElementChild.classList.contains("q-pad");
+  // The slide path removes exactly the rows that left the old window, so the new
+  // window must overlap it; without overlap it would run past the spacer rows.
+  if (!force && paged && qWin.rowH && qWin.end > qWin.start
+    && start < qWin.end && end > qWin.start
+    && Math.abs(start - qWin.start) <= QL_SLIDE) {
+    slideQueryWindow(tb, start, end, n, qWin.rowH);
+  } else {
+    let html = queryPadRowHtml(qWin.rowH ? Math.round(start * h) : 0);
+    for (let i = start; i < end; i++) html += queryRowHtml(qPage.rows[i], i);
+    html += queryPadRowHtml(qWin.rowH ? Math.round((n - end) * h) : 0);
+    tb.innerHTML = html;
+    qWin.start = start;
+    qWin.end = end;
+    qWin.n = n;
+    if (!qWin.rowH) {
+      measureQueryRowHeight(tb);
+      // Re-render once with the real row height so the spacers (and therefore
+      // the scrollbar) cover the whole result set before the first scroll.
+      if (qWin.rowH) return paintQueryWindow(true);
+    }
   }
-  if (!qPage.ended && !qPage.loading && end >= n - 5) fetchQueryPage();
+  // Keep a page in hand: fetched well before the viewport reaches the loaded
+  // end, so a fast scroll runs into more rows rather than into the spacer.
+  if (!qPage.ended && !qPage.loading && first + perView >= n - QL_PREFETCH) fetchQueryPage();
+}
+
+// slideQueryWindow moves the rendered window to [start,end) by removing the rows
+// that fell out of it and inserting the ones that came in, then resizing the two
+// spacer rows.
+function slideQueryWindow(tb, start, end, n, h) {
+  const padTop = tb.firstElementChild;
+  const padBottom = tb.lastElementChild;
+  // Move the top edge to `start`, then the bottom edge to `end`. Handling the
+  // two edges separately keeps the rendered rows exactly [start,end) when the
+  // band is clamped at either end of the log (where it also grows and shrinks).
+  const dTop = start - qWin.start;
+  if (dTop > 0) {
+    for (let i = 0; i < dTop; i++) padTop.nextElementSibling.remove();
+  } else if (dTop < 0) {
+    tb.insertBefore(queryRowsFragment(start, qWin.start), padTop.nextElementSibling);
+  }
+  if (end > qWin.end) tb.insertBefore(queryRowsFragment(qWin.end, end), padBottom);
+  else if (end < qWin.end) {
+    for (let i = 0; i < qWin.end - end; i++) padBottom.previousElementSibling.remove();
+  }
+  padTop.firstElementChild.style.height = Math.round(start * h) + "px";
+  padBottom.firstElementChild.style.height = Math.round((n - end) * h) + "px";
+  qWin.start = start;
+  qWin.end = end;
+  qWin.n = n;
+}
+
+const qRowTpl = document.createElement("template");
+function queryRowsFragment(from, to) {
+  let html = "";
+  for (let i = from; i < to; i++) html += queryRowHtml(qPage.rows[i], i);
+  qRowTpl.innerHTML = html;
+  return qRowTpl.content;
 }
 
 // queryPadRowHtml is the height-only stand-in for the rows outside the window.
