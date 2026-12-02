@@ -1241,18 +1241,14 @@ function markGroupsDirty() {
 }
 
 function isPublicDoh(g) {
-  const anyNet = (g.networks || []).some((n) => {
+  // Any catch-all network includes every DoH client that can reach the
+  // listener, whether the group selects all DoH or leaves the IDs blank.
+  return (g.networks || []).some((n) => {
     const v = String(n).trim();
     if (v.startsWith("!")) return false; // exclusions do not widen the view
     // Any /0 parses to the catch-all mask, including "0.0.0.1/0".
     return v === "*" || v.endsWith("/0");
   });
-  const anyDoh = (g.clients || []).some((c) => {
-    const v = String(c).trim();
-    if (v.startsWith("!")) return false;
-    return v === "*" || v === "/dns-query/*";
-  });
-  return anyNet && anyDoh;
 }
 
 function renderGroups() {
@@ -1290,7 +1286,7 @@ function renderGroups() {
             <textarea class="input g-networks" data-gi="${i}" data-g-field="networks" rows="2" placeholder="192.168.1.0/24   ·   * = all clients">${esc((g.networks || []).join("\n"))}</textarea>
           </div>
           <div class="field">
-            <label>DoH client IDs <span class="faint">optional · * = all DoH · ! excludes</span></label>
+            <label>DoH client IDs <span class="faint">optional · * = all DoH (DoH-only) · blank = plain + DoH · ! excludes</span></label>
             <input class="input g-clients" data-gi="${i}" data-g-field="clients" value="${esc((g.clients || []).join(", "))}" placeholder="kids-tablet   ·   * = all DoH"/>
             <span class="hint">Only breaks ties between equally specific networks; IDs are self-asserted.</span>
           </div>
