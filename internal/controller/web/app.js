@@ -147,6 +147,10 @@ function renderNav() {
 }
 
 function go(page, push = true) {
+  if (current === "upstream" && page !== "upstream" && upstreamDirty) {
+    if (!confirm("Discard unsaved upstream changes?")) return;
+    clearDirty();
+  }
   current = page;
   document.body.dataset.page = page;
   document.querySelectorAll(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.nav === page));
@@ -244,9 +248,7 @@ const STAT_RANGES = {
 // survive blipd/blipc restarts. renderDashboard only updates live status;
 // fetchStats loads the range-scoped numbers, per-instance breakdown and chart.
 async function renderDashboard() {
-  const on = instances.filter((i) => i.online).length;
-  $("d-online").textContent = on;
-  $("d-total").textContent = instances.length;
+  // Fleet health lives in the sidebar footer and the Instances panel below.
   // Fleet-wide refused count = sum of each instance's cumulative rate_limited
   // counter (cumulative since its last restart; tracked separately from the
   // resolved query totals so the limiter no longer pollutes QPS/cache stats).
@@ -266,7 +268,7 @@ async function renderDashboard() {
 function paintErrorsStat() {
   $("d-errors").textContent = fmt(errSummary.upstream + errSummary.refused);
   $("d-errors-break").textContent =
-    `${fmt(errSummary.upstream)} upstream · ${fmt(errSummary.refused)} rate-limited`;
+    `${fmt(errSummary.upstream)} upstream · ${fmt(errSummary.refused)} refused`;
 }
 
 function renderDashInstances(perInstance) {
@@ -302,6 +304,7 @@ function renderTopClients(rows, totalQueries) {
     return;
   }
   const total = Number(totalQueries) || 0;
+  const peak = Math.max(...list.map((r) => Number(r.queries) || 0), 0);
   el.innerHTML = list.map((r, i) => {
     const pct = total > 0 ? (Number(r.queries) || 0) / total * 100 : 0;
     const pctText = pct >= 1 ? pct.toFixed(1) : pct.toFixed(2);
@@ -310,7 +313,7 @@ function renderTopClients(rows, totalQueries) {
       <div class="grow q-client" style="min-width:0">${clientCellHtml(r)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(r.queries)}</div>
-        <div class="cell-sub" title="${fmt(r.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${Math.min(100, pct)}%"></i></span> ${pctText}% of total</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(r.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(r.queries) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
       </div>
     </li>`;
   }).join("");
@@ -324,6 +327,7 @@ function renderTopBlocked(domains, totalQueries) {
     return;
   }
   const total = Number(totalQueries) || 0;
+  const peak = Math.max(...list.map((d) => Number(d.blocked) || 0), 0);
   el.innerHTML = list.map((d, i) => {
     const pct = total > 0 ? (Number(d.blocked) || 0) / total * 100 : 0;
     const pctText = pct >= 1 ? pct.toFixed(1) : pct.toFixed(2);
@@ -332,7 +336,7 @@ function renderTopBlocked(domains, totalQueries) {
       <div class="grow q-dom" style="min-width:0" title="${esc(d.domain)}">${esc(d.domain)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(d.blocked)}</div>
-        <div class="cell-sub" title="${fmt(d.blocked)} of ${fmt(total)} queries"><span class="meter red"><i style="width:${Math.min(100, pct)}%"></i></span> ${pctText}% of total</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.blocked)} of ${fmt(total)} queries"><span class="meter red"><i style="width:${peak ? (Number(d.blocked) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
       </div>
     </li>`;
   }).join("");
@@ -346,6 +350,7 @@ function renderTopDomains(domains, totalQueries) {
     return;
   }
   const total = Number(totalQueries) || 0;
+  const peak = Math.max(...list.map((d) => Number(d.queries) || 0), 0);
   el.innerHTML = list.map((d, i) => {
     const pct = total > 0 ? (Number(d.queries) || 0) / total * 100 : 0;
     const pctText = pct >= 1 ? pct.toFixed(1) : pct.toFixed(2);
@@ -354,7 +359,7 @@ function renderTopDomains(domains, totalQueries) {
       <div class="grow q-dom" style="min-width:0" title="${esc(d.domain)}">${esc(d.domain)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(d.queries)}</div>
-        <div class="cell-sub" title="${fmt(d.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${Math.min(100, pct)}%"></i></span> ${pctText}% of total</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(d.queries) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
       </div>
     </li>`;
   }).join("");
@@ -506,10 +511,15 @@ function pushEvent(e) {
   eventsRenderTimer = setTimeout(() => { renderEvents(); }, 2000);
 }
 function eventRow(e) {
-  const kind = e.type === "block" ? { b: 'badge err', ic: IC.block } : e.type === "pass" ? { b: 'badge on', ic: IC.query } : { b: "badge accent", ic: IC.shield };
+  // Same words and colours as the Query Log: blocked is the alarm, allowed
+  // is the positive default.
+  const kind = e.type === "block" ? { b: "badge err", label: "Blocked" }
+    : e.type === "pass" ? { b: "badge on", label: "Allowed" }
+    : e.type === "error" ? { b: "badge warn", label: "Error" }
+    : { b: "badge accent", label: e.type };
   const resp = e.type === "pass" ? respSummary(e) : "";
   return `<li><span class="t">${new Date(e.at).toLocaleTimeString()}</span>
-      <span class="badge ${kind.b}">${esc(e.type)}</span>
+      <span class="${kind.b}">${esc(kind.label)}</span>
       <div class="grow" style="min-width:0">
         <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)">${esc(e.domain || e.msg || e.type)}</div>
         ${resp ? `<div class="cell-sub">${resp}</div>` : `<div class="cell-sub">${esc(e.instance || e.instance_id || "")}${e.client ? " · " + esc(e.client) : ""}</div>`}
@@ -558,14 +568,14 @@ function renderInstances() {
     return `<tr>
       <td>
         <div class="cell-main"><span class="dot ${i.online ? "on" : "off"}"></span><a href="#" data-act="detail" data-id="${esc(i.id)}" style="color:inherit;cursor:pointer">${esc(i.label || i.id)}</a>${i.mgmt_insecure ? ' <span class="badge warn" title="Management API uses cleartext HTTP — bearer tokens cross the network unencrypted. Enable TLS on blipd (-admin-tls-cert/-key) or co-locate via Unix socket.">http</span>' : ""}</div>
-        <div class="cell-sub mono">${esc(i.id)}</div>
+        ${i.label && i.label !== i.id ? `<div class="cell-sub mono">${esc(i.id)}</div>` : ""}
       </td>
       <td>
         <span class="status-pill ${i.online ? "on" : "off"}">${i.online ? "online" : "offline"}</span>
         ${fleetUpdateJob.running && i.id === fleetUpdateJob.current ? '<span class="badge accent" title="This node is being updated by the serialized update job">updating…</span>' : (i.update_available ? '<span class="badge warn" title="Running ' + esc(i.health.version || 'unknown') + ' → ' + esc(i.latest_version || 'newer build') + ' available">update available</span>' : (i.online && i.health ? '<span class="badge on" title="Running ' + esc(i.health.version || 'unknown version') + '">up to date</span>' : ''))}
       </td>
       <td class="num">${fmt(s.queries_total ?? 0)}</td>
-      <td class="num"><span style="color:${s.blocked_total ? "var(--red)" : "inherit"}">${fmt(s.blocked_total ?? 0)}</span></td>
+      <td class="num">${fmt(s.blocked_total ?? 0)}</td>
       <td class="num">${fmt(s.cached ?? 0)}</td>
       <td class="num mono">${ping}</td>
       <td><span class="badge ${i.adopted ? "on" : "off"}" title="${i.adopted ? "Claimed: the controller holds this instance's admin token" : esc(i.error || "Not yet adopted — click Adopt and enter the claim code from the blipd host")}">${i.adopted ? "adopted" : "pending"}</span></td>
@@ -1535,12 +1545,11 @@ function clientRowHtml(r) {
   const rate = r.queries > 0 ? Math.round(100 * r.blocked / r.queries) : 0;
   return `<tr>
     <td class="q-client">${clientCellHtml(r)}</td>
-    <td class="q-name">${r.name ? esc(r.name) : '<span class="faint">—</span>'}</td>
-    <td class="q-count">${fmt(r.queries)}</td>
-    <td class="q-count">${fmt(r.blocked)}</td>
-    <td class="q-count">${rate}%</td>
+    <td class="num q-count">${fmt(r.queries)}</td>
+    <td class="num q-count">${fmt(r.blocked)}</td>
+    <td class="num q-count">${rate}%</td>
     <td class="q-time"><span class="t" data-t="${esc(r.last_seen)}" title="${esc(relTime(r.last_seen))}">…</span></td>
-    <td class="q-rename"><button class="icon-btn" data-rename="${esc(r.client)}" data-kind="${esc(r.kind)}" title="Rename client">${IC.edit}</button></td>
+    <td><div class="row-actions"><button class="icon-btn" data-rename="${esc(r.client)}" data-kind="${esc(r.kind)}" title="Rename client">${IC.edit}</button></div></td>
   </tr>`;
 }
 async function renderClients() {
@@ -1552,8 +1561,8 @@ async function renderClients() {
     const clients = rows.filter((r) => r.kind !== "ip");
     $("c-ip-count").textContent = ips.length + " (24h)";
     $("c-client-count").textContent = clients.length + " (24h)";
-    renderClientRows($("c-ip-tbody"), ips, 7, "No origin IPs", "Nothing queried this resolver in the last 24 hours.");
-    renderClientRows($("c-client-tbody"), clients, 7, "No DoH clients", "No request included a /dns-query/{client-id} path.");
+    renderClientRows($("c-ip-tbody"), ips, 6, "No origin IPs", "Nothing queried this resolver in the last 24 hours.");
+    renderClientRows($("c-client-tbody"), clients, 6, "No DoH clients", "No request included a /dns-query/{client-id} path.");
   } catch (e) {
     renderClientErr($("c-ip-tbody"), e.message);
     renderClientErr($("c-client-tbody"), e.message);
@@ -1568,7 +1577,7 @@ function renderClientRows(tb, rows, cols, title, msg) {
   tb.querySelectorAll(".t").forEach((t) => { t.textContent = timeAgo(t.dataset.t); });
 }
 function renderClientErr(tb, msg) {
-  tb.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.warn}</div><h4>Clients unavailable</h4><p>${esc(msg)}</p></div></td></tr>`;
+  tb.innerHTML = `<tr class="empty-row"><td colspan="6"><div class="empty"><div class="empty-ic">${IC.warn}</div><h4>Clients unavailable</h4><p>${esc(msg)}</p></div></td></tr>`;
 }
 function propsCInstanceOptions() {
   const sel = $("c-instance");
@@ -1955,28 +1964,34 @@ function trustDefault(address) {
 function effectiveTrust(u) {
   return typeof u.trust_ad === "boolean" ? u.trust_ad : trustDefault(u.address);
 }
-function serverRow(u) {
+function serverRow(u, maxPrio) {
   const row = document.createElement("div");
-  row.className = "row up-row";
+  row.className = "up-row";
+  const top = Math.max(5, Number(maxPrio) || 0, Number(u.priority) || 0);
+  let prio = "";
+  for (let p = 0; p <= top; p++) {
+    prio += `<option value="${p}" ${(Number(u.priority) || 0) === p ? "selected" : ""}>${p === 0 ? "0 · route-only" : p + " · failover"}</option>`;
+  }
   row.dataset.trust = effectiveTrust(u) ? "1" : "0";
   row.dataset.trustTouched = typeof u.trust_ad === "boolean" ? "1" : "0";
   row.innerHTML = `
-    <input class="input up-name" placeholder="name (e.g. quad9)" style="width:120px" value="${esc(u.name || "")}"/>
-    <input class="input grow up-addr" placeholder="tls://1.1.1.1 (DoT:853), 9.9.9.9 (udp:53) or https://1.1.1.1/dns-query" value="${esc(u.address || "")}"/>
-    <input class="input up-prio" type="number" min="0" title="Priority — lower = higher priority; 0 = route-only" style="width:72px" value="${esc(u.priority ?? "")}"/>
-    <input class="input up-timeout" type="number" min="1" title="Seconds to wait before failing over to the next server (default 5)" style="width:72px" placeholder="5" value="${esc(u.timeout_sec ?? "")}"/>
-    <button class="icon-btn up-del" title="Remove">${IC.trash}</button>`;
+    <input class="input up-name" placeholder="name (e.g. quad9)" value="${esc(u.name || "")}"/>
+    <input class="input up-addr" placeholder="tls://1.1.1.1 (DoT:853), 9.9.9.9 (udp:53) or https://1.1.1.1/dns-query" title="${esc(u.address || "")}" value="${esc(u.address || "")}"/>
+    <select class="select up-prio" title="Priority — 1+ joins the failover rotation (lower first); 0 = route-only">${prio}</select>
+    <input class="input up-timeout" type="number" min="1" title="Seconds to wait before failing over to the next server (default 5)" placeholder="5" value="${esc(u.timeout_sec ?? "")}"/>
+    <button class="icon-btn up-del" title="Remove" aria-label="Remove server">${IC.trash}</button>`;
   const addrIn = row.querySelector(".up-addr");
   // Until the operator picks resolvers explicitly, follow the transport
   // default while the address is typed (DoT/DoH trusted, plain UDP/TCP not).
   addrIn.oninput = () => {
+    addrIn.title = addrIn.value;
     if (row.dataset.trustTouched === "1") return;
     row.dataset.trust = trustDefault(addrIn.value) ? "1" : "0";
     syncDNSSECUI();
   };
   row.querySelector(".up-del").onclick = () => {
     row.remove();
-    serversDirty = true;
+    markDirty("servers");
     refreshRouteServerOptions();
     syncDNSSECUI();
   };
@@ -1990,7 +2005,8 @@ function renderServerList(list, effective) {
   // rows so their trust_ad values can be picked in the DNSSEC modal (saving
   // materializes the list).
   const rows = list.length ? list : eff;
-  for (const u of rows) wrap.appendChild(serverRow(u));
+  const maxPrio = Math.max(0, ...eff.map((u) => Number(u.priority) || 0), eff.length + 1);
+  for (const u of rows) wrap.appendChild(serverRow(u, maxPrio));
   if (!list.length) {
     wrap.insertAdjacentHTML("afterbegin", eff.length
       ? `<div class="hint" style="padding:2px 0 6px">No instance override — these are the inherited fleet-wide servers. Saving an edited list here replaces them for this instance.</div>`
@@ -2020,9 +2036,8 @@ function dnssecRows() {
     .filter((row) => row.querySelector(".up-addr").value.trim() !== "");
 }
 
-// DNSSEC editor: the master toggle plus a UniFi-style resolver picker.
-// "All upstream servers" trusts every resolver; unticking it reveals the
-// picker, whose modal selects individual resolvers.
+// DNSSEC editor: the master toggle plus a resolver picker. "All trusted" is
+// just the picker's full state, so there is no separate all-servers checkbox.
 function syncDNSSECUI() {
   const on = $("s-dnssec").checked;
   $("s-dnssec-opts").classList.toggle("hidden", !on);
@@ -2032,25 +2047,18 @@ function syncDNSSECUI() {
   }
   const rows = dnssecRows();
   const trusted = rows.filter((row) => row.dataset.trust === "1");
-  const all = $("s-dnssec-all");
-  all.checked = rows.length > 0 && trusted.length === rows.length;
   const pick = $("s-dnssec-select");
-  pick.classList.toggle("hidden", all.checked);
   pick.disabled = rows.length === 0;
-  if (all.checked) {
-    $("s-dnssec-list-hint").textContent = "All listed resolvers are trusted. Untick “All upstream servers” to choose individually.";
-  } else {
-    $("s-dnssec-list-hint").textContent = rows.length
-      ? "Choose which resolvers validate DNSSEC; only tick plaintext resolvers on a trusted path (loopback/LAN)."
-      : "Add an upstream server first.";
-    $("s-dnssec-selected-title").textContent = trusted.length
-      ? `${trusted.length} of ${rows.length} resolver${rows.length === 1 ? "" : "s"} trusted`
-      : "Select resolvers";
-    $("s-dnssec-selected-sub").textContent = trusted.map((row) =>
-      row.querySelector(".up-name").value.trim() || row.querySelector(".up-addr").value.trim()
-    ).join(", ");
-  }
-  $("s-dnssec-warn").textContent = rows.length && !trusted.length
+  const n = rows.length;
+  $("s-dnssec-selected-title").textContent = !n
+    ? "Add an upstream server first"
+    : trusted.length === n
+      ? `All ${n} resolver${n === 1 ? "" : "s"} trusted`
+      : `${trusted.length} of ${n} resolver${n === 1 ? "" : "s"} trusted`;
+  $("s-dnssec-selected-sub").textContent = trusted.map((row) =>
+    row.querySelector(".up-name").value.trim() || row.querySelector(".up-addr").value.trim()
+  ).join(", ");
+  $("s-dnssec-warn").textContent = n && !trusted.length
     ? "No upstream is trusted — AD will always be discarded."
     : "";
 }
@@ -2075,15 +2083,6 @@ $("s-dnssec").addEventListener("change", syncDNSSECUI);
 $("s-dnssec-inherit").addEventListener("change", (e) => {
   $("s-dnssec").disabled = e.target.checked;
   if (e.target.checked) $("s-dnssec").checked = savedDNSSEC;
-  syncDNSSECUI();
-});
-$("s-dnssec-all").addEventListener("change", (e) => {
-  const on = e.target.checked;
-  for (const row of dnssecRows()) {
-    row.dataset.trust = on ? "1" : "0";
-    row.dataset.trustTouched = "1";
-  }
-  serversDirty = true;
   syncDNSSECUI();
 });
 
@@ -2147,10 +2146,16 @@ function openResolverModal() {
 $("s-dnssec-select").onclick = openResolverModal;
 $("resolver-search").oninput = renderResolverList;
 $("resolver-search").addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hide("modal-resolvers");
+  if (e.key === "Escape") { hide("modal-resolvers"); $("s-dnssec-select").focus(); }
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("modal-resolvers").classList.contains("hidden")) hide("modal-resolvers");
+  if (e.key === "Escape" && !$("modal-resolvers").classList.contains("hidden")) {
+    hide("modal-resolvers");
+    $("s-dnssec-select").focus();
+  }
+});
+$("modal-resolvers").addEventListener("click", (e) => {
+  if (e.target.closest("[data-close]")) setTimeout(() => $("s-dnssec-select").focus(), 0);
 });
 $("resolver-all").onchange = (e) => {
   const on = e.target.checked;
@@ -2165,37 +2170,35 @@ $("resolver-save").onclick = () => {
     entry.row.dataset.trustTouched = "1";
     changed = true;
   }
-  if (changed) serversDirty = true;
+  if (changed) markDirty("servers");
   hide("modal-resolvers");
   syncDNSSECUI();
-  // The modal's Save is the commit action, like the UniFi picker: persist the
-  // new trust set (and the current Use DNSSEC switch) via the panel Save.
-  if (changed) $("s-save-upstream").click();
+  $("s-dnssec-select").focus();
 };
 
 // Any edit in the server list marks it dirty, so an instance-scope save does
 // not materialize an inherited list just to save the DNSSEC toggle.
-$("s-upstream-list").addEventListener("input", () => { serversDirty = true; syncDNSSECUI(); });
-$("s-upstream-list").addEventListener("change", () => { serversDirty = true; syncDNSSECUI(); });
 // A route is {name, qname_suffix, server, client_cidr, disabled}. server
 // references a named server by name; matching queries are forwarded to it.
 // The leading checkbox is the enable/disable switch (a disabled route is kept
 // but never matches queries).
 function routeRow(r, serverOpts) {
   const row = document.createElement("div");
-  row.className = "row cf-row";
+  row.className = "cf-row" + (r.disabled ? " cf-off" : "");
   const opts = serverOpts.map((s) => `<option value="${esc(s.name)}" ${s.name === r.server ? "selected" : ""}>${esc(s.name || "server#" + s.address)}</option>`).join("");
   const extra = r.server && !serverOpts.some((s) => s.name === r.server) ? `<option value="${esc(r.server)}" selected>${esc(r.server)}</option>` : "";
+  const placeholder = `<option value="" ${r.server ? "" : "selected"}>Choose server</option>`;
   const fallback = opts ? "" : `<option value="">(add a server first)</option>`;
   const on = !r.disabled ? "checked" : "";
   row.innerHTML = `
-    <input class="cf-on" type="checkbox" title="Enabled — off keeps the rule but it never matches" ${on} style="width:16px"/>
-    <input class="input cf-name" placeholder="label" style="width:90px" value="${esc(r.name || "")}"/>
-    <input class="input grow cf-suffix" placeholder=".corp." title="Query name suffix to match (trailing dot optional)" value="${esc(r.qname_suffix || "")}"/>
-    <select class="select cf-server" style="width:150px">${extra}${opts}${fallback}</select>
-    <input class="input cf-cidr" placeholder="10.0.0.0/8" title="Client source CIDR (blank = all clients)" style="width:120px" value="${esc(r.client_cidr || "")}"/>
-    <button class="icon-btn cf-del" title="Remove">${IC.trash}</button>`;
-  row.querySelector(".cf-del").onclick = () => row.remove();
+    <input class="cf-on" type="checkbox" aria-label="Route enabled" title="Enabled — off keeps the rule but it never matches" ${on}/>
+    <input class="input cf-name" placeholder="label" value="${esc(r.name || "")}"/>
+    <input class="input cf-suffix" placeholder=".corp." title="Query name suffix to match (trailing dot optional)" value="${esc(r.qname_suffix || "")}"/>
+    <select class="select cf-server" title="Named upstream server for matching queries">${placeholder}${extra}${opts}${fallback}</select>
+    <input class="input cf-cidr" placeholder="all clients" title="Client source CIDR (blank = all clients)" value="${esc(r.client_cidr === "0.0.0.0/0" ? "" : (r.client_cidr || ""))}"/>
+    <button class="icon-btn cf-del" title="Remove" aria-label="Remove route">${IC.trash}</button>`;
+  row.querySelector(".cf-on").onchange = (e) => row.classList.toggle("cf-off", !e.target.checked);
+  row.querySelector(".cf-del").onclick = () => { row.remove(); markDirty("routes"); };
   return row;
 }
 // defaultLocalPTRRoute is the built-in "local PTR forwarding" rule: reverse-DNS
@@ -2204,12 +2207,18 @@ function routeRow(r, serverOpts) {
 function defaultLocalPTRRoute() {
   return { name: "local-ptr", qname_suffix: ".in-addr.arpa.", server: "", client_cidr: "", disabled: true };
 }
-function renderRouteList(routes, serverOpts, seedDefault) {
+function renderRouteList(routes, serverOpts) {
   const wrap = $("s-cf-list");
   wrap.innerHTML = "";
-  if (!routes.length && seedDefault) routes = [defaultLocalPTRRoute()];
   for (const r of routes) wrap.appendChild(routeRow(r, serverOpts));
-  if (!routes.length) wrap.innerHTML = `<div class="hint" style="padding:2px 0 6px">No conditional-forwarding routes — matching queries use the automatic rotation.</div>`;
+  if (!routes.length) {
+    wrap.innerHTML = `<div class="hint" style="padding:2px 0 6px">No routes — queries use the rotation above. <button type="button" class="btn btn-sm" id="s-cf-template">Add local-PTR template</button></div>`;
+    $("s-cf-template").onclick = () => {
+      wrap.innerHTML = "";
+      wrap.appendChild(routeRow(defaultLocalPTRRoute(), serverOpts));
+      markDirty("routes");
+    };
+  }
 }
 function collectRoutes() {
   return [...document.querySelectorAll("#s-cf-list .cf-row")].map((row) => ({
@@ -2232,7 +2241,7 @@ function refreshRouteServerOptions() {
   document.querySelectorAll("#s-cf-list .cf-row .cf-server").forEach((sel) => {
     const cur = sel.value;
     const extra = cur && !servers.some((s) => s.name === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : "";
-    sel.innerHTML = extra + options + fallback;
+    sel.innerHTML = `<option value="">Choose server</option>` + extra + options + fallback;
     sel.value = cur;
   });
 }
@@ -2242,7 +2251,34 @@ let savedUpServers = [];       // fleet-wide default named servers
 let savedUpRoutes = [];        // fleet-wide default conditional-forwarding routes
 let savedUpBootstrap = [];     // fleet-wide default bootstrap DNS resolvers
 let savedDNSSEC = false;       // fleet-wide delegated-DNSSEC switch
-let serversDirty = false;      // true once the server list was edited in this scope
+let serversDirty = false;      // server list edited in this scope
+let routesDirty = false;       // conditional-forwarding routes edited
+let bootDirty = false;         // bootstrap resolvers edited
+let dnssecDirty = false;       // DNSSEC toggle or trust picker edited
+let upstreamDirty = false;     // any unsaved edit on the Upstream page
+let savingUpstream = false;    // a save request is in flight
+let editSeq = 0;               // bumps on every edit, so in-flight saves do not clear them
+function setUpstreamDirty(on) {
+  upstreamDirty = on;
+  const b = $("s-up-dirty");
+  if (b) b.classList.toggle("hidden", !on);
+  const save = $("s-save-upstream");
+  if (save) save.disabled = !on;
+}
+// Per-section flags let an instance-scope save send only what was edited, so
+// saving the DNSSEC toggle cannot materialize an inherited route list.
+function markDirty(section) {
+  editSeq++;
+  if (section === "servers") serversDirty = true;
+  if (section === "routes") routesDirty = true;
+  if (section === "bootstrap") bootDirty = true;
+  if (section === "dnssec") dnssecDirty = true;
+  setUpstreamDirty(true);
+}
+function clearDirty() {
+  serversDirty = routesDirty = bootDirty = dnssecDirty = false;
+  setUpstreamDirty(false);
+}
 
 // visibleUpServers/visibleUpRoutes/visibleUpBootstrap return what the editor
 // should show for a scope: the fleet default at "default", otherwise only the
@@ -2285,21 +2321,26 @@ function upsertOverrideField(id, field, value) {
 // upstream server before dialing it.
 function bootstrapRow(b) {
   const row = document.createElement("div");
-  row.className = "row up-row";
+  row.className = "boot-row";
   row.innerHTML = `
-    <input class="input grow boot-addr" placeholder="1.1.1.1 (udp:53) or https://1.1.1.1/dns-query" value="${esc(b.address || "")}"/>
-    <button class="icon-btn boot-del" title="Remove">${IC.trash}</button>`;
-  row.querySelector(".boot-del").onclick = () => row.remove();
+    <input class="input boot-addr" placeholder="1.1.1.1 (udp:53) or https://1.1.1.1/dns-query" value="${esc(b.address || "")}"/>
+    <button class="icon-btn boot-del" title="Remove" aria-label="Remove bootstrap resolver">${IC.trash}</button>`;
+  row.querySelector(".boot-del").onclick = () => {
+    row.remove();
+    if (!document.querySelector("#s-boot-list .boot-row")) renderBootstrapList([]);
+    markDirty("bootstrap");
+  };
   return row;
 }
 function renderBootstrapList(list) {
   const wrap = $("s-boot-list");
   wrap.innerHTML = "";
   for (const b of list) wrap.appendChild(bootstrapRow(b));
+  $("s-boot-head").classList.toggle("hidden", list.length === 0);
   if (!list.length) wrap.innerHTML = `<div class="hint" style="padding:2px 0 6px">No bootstrap resolvers — a DoH server hostname is resolved via the system resolver.</div>`;
 }
 function collectBootstrap() {
-  return [...document.querySelectorAll("#s-boot-list .up-row")].map((row) => ({
+  return [...document.querySelectorAll("#s-boot-list .boot-row")].map((row) => ({
     address: row.querySelector(".boot-addr").value.trim(),
   })).filter((b) => b.address !== "");
 }
@@ -2538,38 +2579,20 @@ function renderScopeSelect() {
 
 function loadScopeEditor() {
   renderScopeSelect();
-  const badge = $("s-scope-badge");
-  const cfBadge = $("s-cf-badge");
-  const bootBadge = $("s-boot-badge");
   const hint = $("s-scope-hint");
   const cfHint = $("s-cf-hint");
-  const upHint = $("s-up-hint");
   const bootHint = $("s-boot-hint");
   if (scopeState === "default") {
-    badge.textContent = "fleet-wide";
-    badge.className = "badge accent";
-    cfBadge.textContent = "fleet-wide";
-    cfBadge.className = "badge accent";
-    bootBadge.textContent = "fleet-wide";
-    bootBadge.className = "badge accent";
     hint.textContent = "Applies to every instance that doesn't have its own override.";
-    cfHint.textContent = "Matching queries are forwarded to the named server. Routes reference the servers above; a default disabled local-PTR rule is pre-seeded for you.";
-    upHint.textContent = "priority 1+ servers form the automatic failover rotation; priority 0 servers are used only by conditional-forwarding routes.";
-    bootHint.textContent = "Resolve the hostname of a DoH server above through these resolvers before dialing it. Each can be UDP (\"1.1.1.1\") or DoH (\"https://1.1.1.1/dns-query\").";
+    cfHint.textContent = "Matching queries go to the named server; everything else uses the rotation above.";
+    bootHint.textContent = "UDP (\"1.1.1.1\") or DoH (\"https://1.1.1.1/dns-query\").";
     renderServerList(savedUpServers);
-    renderRouteList(savedUpRoutes, savedUpServers, true);
+    renderRouteList(savedUpRoutes, savedUpServers);
     renderBootstrapList(savedUpBootstrap);
   } else {
-    badge.textContent = "instance";
-    badge.className = "badge purple";
-    cfBadge.textContent = "instance";
-    cfBadge.className = "badge purple";
-    bootBadge.textContent = "instance";
-    bootBadge.className = "badge purple";
-    hint.textContent = "Only for this instance. Fields you leave blank inherit the fleet-wide default.";
-    cfHint.textContent = "Only for this instance. Blank = inherit the fleet-wide default.";
-    upHint.textContent = "Rows show the inherited fleet list until you edit them; saving an edited list replaces it for this instance.";
-    bootHint.textContent = "Only for this instance. Blank = inherit the fleet-wide bootstrap resolvers.";
+    hint.textContent = "Only for this instance; blank inherits the fleet default.";
+    cfHint.textContent = "Only for this instance; blank inherits the fleet default.";
+    bootHint.textContent = "Only for this instance; blank inherits the fleet default.";
     const o = savedOverrides[scopeState] || {};
     const own = Array.isArray(o.upstream_servers) ? o.upstream_servers : [];
     renderServerList(own, own.length ? own : savedUpServers);
@@ -2577,7 +2600,7 @@ function loadScopeEditor() {
     renderRouteList(routes, effectiveUpServers(scopeState));
     renderBootstrapList(Array.isArray(o.upstream_bootstrap) ? o.upstream_bootstrap : []);
   }
-  serversDirty = false;
+  clearDirty();
   loadDNSSECEditor();
 }
 
@@ -3124,39 +3147,94 @@ $("p-save").onclick = savePolicy;
 /* settings */
 $("s-up-add").onclick = () => {
   const prios = collectServers().map((s) => s.priority).filter((p) => p > 0);
-  $("s-upstream-list").appendChild(serverRow({ name: "", address: "", priority: (prios.length ? Math.max(...prios) + 1 : 1) }));
-  serversDirty = true;
+  const next = prios.length ? Math.max(...prios) + 1 : 1;
+  $("s-upstream-list").appendChild(serverRow({ name: "", address: "", priority: next }, Math.max(next, ...prios)));
+  markDirty("servers");
   // Keep the conditional-forwarding dropdowns in sync so the new server is
   // selectable immediately, without a page refresh.
   refreshRouteServerOptions();
   syncDNSSECUI();
 };
-$("s-save-upstream").onclick = async () => {
-  const servers = collectServers();
+// One save for the whole page: the settings API accepts the server pool,
+// routes and bootstrap in a single request, so there is no way to save a
+// route that points at an unsaved server or to commit half the page.
+// A half-filled row would be dropped silently by the collectors, so reject it
+// before anything is written.
+function validateUpstreamPage() {
+  for (const row of document.querySelectorAll("#s-upstream-list .up-row")) {
+    const name = row.querySelector(".up-name").value.trim();
+    const addr = row.querySelector(".up-addr").value.trim();
+    if (name && !addr) return `server “${name}” has no address`;
+  }
+  for (const row of document.querySelectorAll("#s-cf-list .cf-row")) {
+    // A disabled route is carried through config but never matches, so an
+    // incomplete template is allowed until it is switched on.
+    if (!row.querySelector(".cf-on").checked) continue;
+    const suffix = row.querySelector(".cf-suffix").value.trim();
+    const server = row.querySelector(".cf-server").value;
+    if (suffix && !server) return "a route with a suffix has no server";
+    if (!suffix && server) return "a route has a server but no suffix";
+  }
+  return "";
+}
+
+async function saveUpstreamPage() {
+  if (savingUpstream) return;
   const st = $("s-up-status");
+  const problem = validateUpstreamPage();
+  if (problem) { st.textContent = ""; toast(problem, "err"); return; }
+  const wantPool = serversDirty || routesDirty || bootDirty;
+  const wantDNSSEC = dnssecDirty;
+  if (!wantPool && !wantDNSSEC) return;
+  const btn = $("s-save-upstream");
+  const seqAtStart = editSeq;
+  savingUpstream = true;
+  btn.disabled = true;
   st.textContent = "saving…";
+  try { return await saveUpstreamPageInner({ st, wantPool, wantDNSSEC, seqAtStart }); }
+  finally {
+    savingUpstream = false;
+    if (upstreamDirty) btn.disabled = false;
+  }
+}
+async function saveUpstreamPageInner({ st, wantPool, wantDNSSEC, seqAtStart }) {
   const isDefault = scopeState === "default";
+  const servers = collectServers();
+  const routes = collectRoutes();
+  const bootstrap = collectBootstrap();
   const applied = {};
-  const msgs = [];
-  try {
-    // Save the server list (including each row's trust_ad) unless this is an
-    // instance scope with no server edits: saving an inherited list would
-    // silently materialize it as an instance override.
-    if (isDefault || serversDirty) {
-      const body = isDefault
-        ? { upstream_servers: servers }
-        : { scope: "instance", instance: scopeState, upstream_servers: servers };
+  if (wantPool) {
+    // At instance scope only the edited sections are sent; an untouched list
+    // stays inherited instead of being copied into an override.
+    const body = isDefault
+      ? { upstream_servers: servers, upstream_routes: routes, upstream_bootstrap: bootstrap }
+      : { scope: "instance", instance: scopeState };
+    if (!isDefault) {
+      if (serversDirty) body.upstream_servers = servers;
+      if (routesDirty) body.upstream_routes = routes;
+      if (bootDirty) body.upstream_bootstrap = bootstrap;
+    }
+    try {
       const r = await API("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const d = await r.json();
       Object.assign(applied, d.applied || {});
-      if (isDefault) savedUpServers = servers;
-      else upsertOverrideField(scopeState, "upstream_servers", servers);
-      msgs.push(isDefault
-        ? (servers.length ? "fleet upstream servers saved" : "fleet upstream servers cleared")
-        : (servers.length ? "instance upstream servers saved" : "instance upstream servers cleared (inherits fleet)"));
+    } catch (e) {
+      st.textContent = "";
+      toast("save failed: " + e.message, "err");
+      return;
     }
-    // Save the DNSSEC switch separately (it is pushed independently of the
-    // upstream list). Instance scope can inherit the fleet setting.
+    if (isDefault) {
+      savedUpServers = servers;
+      savedUpRoutes = routes;
+      savedUpBootstrap = bootstrap;
+    } else {
+      if (serversDirty) upsertOverrideField(scopeState, "upstream_servers", servers);
+      if (routesDirty) upsertOverrideField(scopeState, "upstream_routes", routes);
+      if (bootDirty) upsertOverrideField(scopeState, "upstream_bootstrap", bootstrap);
+    }
+  }
+  if (wantDNSSEC) {
+    // DNSSEC is pushed independently of the pool, so it is a second request.
     let dnBody;
     if (isDefault) {
       dnBody = { dnssec: $("s-dnssec").checked };
@@ -3165,36 +3243,47 @@ $("s-save-upstream").onclick = async () => {
     } else {
       dnBody = { scope: "instance", instance: scopeState, dnssec: $("s-dnssec").checked };
     }
-    const r2 = await API("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(dnBody) });
-    const d2 = await r2.json();
-    Object.assign(applied, d2.applied || {});
+    try {
+      const r2 = await API("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(dnBody) });
+      const d2 = await r2.json();
+      Object.assign(applied, d2.applied || {});
+    } catch (e) {
+      // The pool is already saved; say so instead of reporting a total failure.
+      setUpstreamDirty(true);
+      st.textContent = wantPool ? "upstream saved · DNSSEC failed" : "DNSSEC save failed";
+      toast("DNSSEC save failed: " + e.message, "err");
+      return;
+    }
     if (isDefault) {
       savedDNSSEC = $("s-dnssec").checked;
-      msgs.push(savedDNSSEC ? "fleet DNSSEC enabled" : "fleet DNSSEC disabled");
     } else if ($("s-dnssec-inherit").checked) {
       const o = savedOverrides[scopeState] || {};
       delete o.dnssec;
       if (Object.keys(o).length) savedOverrides[scopeState] = o;
       else delete savedOverrides[scopeState];
-      msgs.push("instance DNSSEC inherits fleet");
     } else {
-      const o = savedOverrides[scopeState] || {};
-      o.dnssec = $("s-dnssec").checked;
-      savedOverrides[scopeState] = o;
-      msgs.push("instance DNSSEC saved");
+      savedOverrides[scopeState] = { ...(savedOverrides[scopeState] || {}), dnssec: $("s-dnssec").checked };
     }
-    serversDirty = false;
-    const ids = Object.keys(applied);
-    const ok = ids.filter((k) => applied[k] === "ok").length;
-    const failed = ids.filter((k) => applied[k] !== "ok");
-    st.textContent = ids.length ? `saved on blipc · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "") : "saved on blipc · no instance to push to yet";
-    toast(msgs.join(" · ") + (ids.length ? ` (${ok}/${ids.length})` : ""));
-    renderScopeSelect();
-    syncDNSSECUI();
-  } catch (e) { st.textContent = ""; toast("save failed: " + e.message, "err"); }
-};
+  }
+  // Edits typed while the request was in flight are still unsaved; keep the
+  // flags armed (the next save re-sends them idempotently).
+  if (editSeq === seqAtStart) clearDirty();
+  else setUpstreamDirty(true);
+  renderScopeSelect();
+  syncDNSSECUI();
+  const ids = Object.keys(applied);
+  const ok = ids.filter((k) => applied[k] === "ok").length;
+  const failed = ids.filter((k) => applied[k] !== "ok");
+  st.textContent = ids.length ? `saved · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "") : "saved · no instance to push to yet";
+  toast(isDefault ? "fleet upstream settings saved" : "instance upstream settings saved");
+}
+$("s-save-upstream").onclick = saveUpstreamPage;
 $("s-cf-add").onclick = () => {
-  $("s-cf-list").appendChild(routeRow({ name: "", qname_suffix: "", server: "", client_cidr: "" }, effectiveUpServers(scopeState)));
+  const list = $("s-cf-list");
+  const hint = list.querySelector(".hint");
+  if (hint && !list.querySelector(".cf-row")) list.innerHTML = "";
+  list.appendChild(routeRow({ name: "", qname_suffix: "", server: "", client_cidr: "" }, effectiveUpServers(scopeState)));
+  markDirty("routes");
 };
 // testUpstream sends one query for the test domain to every server currently
 // in the editor (saved or not) and renders per-server reachability inline.
@@ -3224,64 +3313,29 @@ $("s-test-upstream").onclick = async () => {
   } catch (e) { box.innerHTML = ""; toast("test failed: " + e.message, "err"); }
   finally { btn.disabled = false; btn.textContent = "Test"; }
 };
-$("s-save-cf").onclick = async () => {
-  const routes = collectRoutes();
-  const st = $("s-cf-status");
-  st.textContent = "saving…";
-  let body, msg;
-  if (scopeState === "default") {
-    body = { upstream_routes: routes };
-    msg = routes.length ? "fleet conditional forwarding saved" : "fleet conditional forwarding cleared";
-  } else {
-    body = { scope: "instance", instance: scopeState, upstream_routes: routes };
-    msg = routes.length ? "instance conditional forwarding saved" : "instance conditional forwarding cleared (inherits fleet)";
+$("s-scope").addEventListener("change", (e) => {
+  if (upstreamDirty && !confirm("Discard unsaved changes on this scope?")) {
+    e.target.value = scopeState;
+    return;
   }
-  try {
-    const r = await API("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const d = await r.json();
-    if (scopeState === "default") savedUpRoutes = routes;
-    else upsertOverrideField(scopeState, "upstream_routes", routes);
-    const applied = d.applied || {};
-    const ids = Object.keys(applied);
-    const ok = ids.filter((k) => applied[k] === "ok").length;
-    const failed = ids.filter((k) => applied[k] !== "ok");
-    st.textContent = ids.length ? `saved on blipc · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "") : "saved on blipc · no instance to push to yet";
-    toast(msg + (ids.length ? ` (${ok}/${ids.length})` : ""));
-    renderScopeSelect();
-  } catch (e) { st.textContent = ""; toast("save failed: " + e.message, "err"); }
-};
-$("s-scope").addEventListener("change", (e) => { scopeState = e.target.value; loadScopeEditor(); });
+  scopeState = e.target.value;
+  loadScopeEditor();
+});
+// Section-scoped dirty tracking; the scope select and Test domain are not config.
+$("s-upstream-list").addEventListener("input", () => markDirty("servers"));
+$("s-cf-list").addEventListener("input", () => markDirty("routes"));
+$("s-cf-list").addEventListener("change", () => markDirty("routes"));
+$("s-boot-list").addEventListener("input", () => markDirty("bootstrap"));
+$("s-dnssec").addEventListener("change", () => markDirty("dnssec"));
+$("s-dnssec-inherit").addEventListener("change", () => markDirty("dnssec"));
 
 $("s-boot-add").onclick = () => {
-  $("s-boot-list").appendChild(bootstrapRow({ address: "" }));
+  const list = $("s-boot-list");
+  const hint = list.querySelector(".hint");
+  if (hint && !list.querySelector(".boot-row")) list.innerHTML = "";
+  list.appendChild(bootstrapRow({ address: "" }));
+  markDirty("bootstrap");
 };
-$("s-save-boot").onclick = async () => {
-  const bootstrap = collectBootstrap();
-  const st = $("s-boot-status");
-  st.textContent = "saving…";
-  let body, msg;
-  if (scopeState === "default") {
-    body = { upstream_bootstrap: bootstrap };
-    msg = bootstrap.length ? "fleet bootstrap DNS saved" : "fleet bootstrap DNS cleared";
-  } else {
-    body = { scope: "instance", instance: scopeState, upstream_bootstrap: bootstrap };
-    msg = bootstrap.length ? "instance bootstrap DNS saved" : "instance bootstrap DNS cleared (inherits fleet)";
-  }
-  try {
-    const r = await API("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const d = await r.json();
-    if (scopeState === "default") savedUpBootstrap = bootstrap;
-    else upsertOverrideField(scopeState, "upstream_bootstrap", bootstrap);
-    const applied = d.applied || {};
-    const ids = Object.keys(applied);
-    const ok = ids.filter((k) => applied[k] === "ok").length;
-    const failed = ids.filter((k) => applied[k] !== "ok");
-    st.textContent = ids.length ? `saved on blipc · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "") : "saved on blipc · no instance to push to yet";
-    toast(msg + (ids.length ? ` (${ok}/${ids.length})` : ""));
-    renderScopeSelect();
-  } catch (e) { st.textContent = ""; toast("save failed: " + e.message, "err"); }
-};
-
 /* DoH editor wiring */
 $("s-doh-scope").addEventListener("change", (e) => { dohScopeState = e.target.value; loadDoHEditor(); });
 $("s-doh-plain").addEventListener("change", (e) => {
@@ -3548,6 +3602,12 @@ document.querySelectorAll("[data-goto]").forEach((a) => a.addEventListener("clic
   if (a.dataset.gotoAction !== undefined) setQueryAction(a.dataset.gotoAction);
   go(a.dataset.goto);
 }));
+// Clickable stat cards are divs, so they need a keyboard path of their own.
+document.querySelectorAll("[data-goto][tabindex]").forEach((a) => a.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  e.preventDefault();
+  a.click();
+}));
 
 /* ---------- live polling ---------- */
 initHA();
@@ -3565,7 +3625,8 @@ pollTimer = setInterval(() => { if (current === "dashboard" || current === "inst
 // user navigates away — otherwise the EventSource can outlive the page
 // in some browsers (especially bfcache) and retain references to large
 // event objects and closures.
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", (e) => {
+  if (upstreamDirty) { e.preventDefault(); e.returnValue = ""; }
   if (pollTimer) clearInterval(pollTimer);
   if (clockTimer) clearInterval(clockTimer);
   if (eventsRenderTimer) clearTimeout(eventsRenderTimer);
