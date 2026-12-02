@@ -2,10 +2,15 @@ version: 2
 updates:
   - package-ecosystem: gomod
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
-    # Vendored tree: PRs update go.mod/go.sum; run `go mod vendor` before merge.
+    # Vendored tree: Dependabot updates go.mod/go.sum AND vendor/ together, so a
+    # single PR is self-consistent. Merging several module PRs in a row leaves
+    # go.mod/go.sum/vendor out of sync in between — run `go mod tidy && go mod
+    # vendor` after the last one, or fold them into a single commit.
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
