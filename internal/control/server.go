@@ -107,6 +107,7 @@ type Controllers struct {
 	ACL       ACLController
 	Cache     CacheController
 	Records   RecordController
+	Groups    ClientGroupController
 	Upstream  LocalResolverController
 	HA        HAController
 	Update    UpdateController
@@ -210,6 +211,15 @@ func (s *Server) SetCacheController(c CacheController) {
 func (s *Server) SetRecordController(c RecordController) {
 	s.mu.Lock()
 	s.ctrls.Records = c
+	s.mu.Unlock()
+}
+
+// SetClientGroupController wires the DNS server's group-scoped record store
+// into the management API so client groups can be managed at runtime by the
+// controller.
+func (s *Server) SetClientGroupController(c ClientGroupController) {
+	s.mu.Lock()
+	s.ctrls.Groups = c
 	s.mu.Unlock()
 }
 
@@ -475,7 +485,8 @@ func (s *Server) handler(local bool) http.Handler {
 	mux.HandleFunc("/api/v1/upstream", auth(s.handleUpstream))   // conditional forwarding
 	mux.HandleFunc("/api/v1/cache", auth(s.handleCache))         // cache size + auto-refresh
 	mux.HandleFunc("/api/v1/cache/purge", auth(s.handleCachePurge))
-	mux.HandleFunc("/api/v1/records", auth(s.handleRecords)) // local DNS records
+	mux.HandleFunc("/api/v1/records", auth(s.handleRecords))           // local DNS records
+	mux.HandleFunc("/api/v1/clientgroups", auth(s.handleClientGroups)) // per-client-group records
 	mux.HandleFunc("/api/v1/ha/status", auth(s.handleHAStatus))
 	mux.HandleFunc("/api/v1/ha", auth(s.handleHAConfig))
 	mux.HandleFunc("/api/v1/ha/validate", auth(s.handleHAValidate))
@@ -724,6 +735,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			if recs, err := rc.GetRecords(); err == nil {
 				st.RecordsHash = RecordsHash(recs)
 			}
+		}
+		// Report the client-group hash separately so a controller can
+		// converge groups independently of the fleet-wide records (and an
+		// older blipd without groups never fights a hash it cannot produce).
+		// Hash in the store: GetClientGroups deep-copies every group and its
+		// records, which is pure allocation on every poll. GroupsHash hashes
+		// the immutable compiled state under its own lock.
+		if gc := ctrls.Groups; gc != nil {
+			st.GroupsHash = gc.GroupsHash()
 		}
 	}
 	s.addUpstreamStats(st)
@@ -1169,6 +1189,54 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, AckResponse{OK: true, Msg: "records cleared"})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleClientGroups manages the instance's client groups: named source-CIDR
+// sets whose members get their own local DNS records (split-horizon views).
+func (s *Server) handleClientGroups(w http.ResponseWriter, r *http.Request) {
+	gc := s.controllers().Groups
+	if gc == nil {
+		http.Error(w, "client groups not available on this instance", http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		groups, err := gc.GetClientGroups()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if groups == nil {
+			groups = []ClientGroup{}
+		}
+		writeJSON(w, ClientGroupsResponse{Groups: groups})
+	case http.MethodPut, http.MethodPost:
+		var req SetClientGroupsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			log.Printf("blipd: management: bad request body: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		// Validate the whole push first: one bad group must not leave the
+		// instance half-configured.
+		if err := ValidateClientGroups(req.Groups); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := gc.SetClientGroups(req.Groups); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, AckResponse{OK: true, Msg: "client groups set"})
+	case http.MethodDelete:
+		if err := gc.SetClientGroups(nil); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, AckResponse{OK: true, Msg: "client groups cleared"})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

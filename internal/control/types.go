@@ -88,6 +88,11 @@ type StatsResponse struct {
 	// RecordsHash is a checksum of the instance's local DNS records so the
 	// controller can detect drift (e.g. after a restart) and re-push them.
 	RecordsHash uint64 `json:"records_hash,omitempty"`
+	// GroupsHash is a checksum of the instance's client groups (including
+	// their per-group records) so the controller can detect drift and re-push
+	// them. Kept separate from RecordsHash so a new controller does not fight
+	// an older blipd over a hash it cannot reproduce.
+	GroupsHash uint64 `json:"groups_hash,omitempty"`
 }
 
 // ListResponse returns the default (nil ID indicates default) plus all policies.
@@ -264,4 +269,30 @@ type RecordsResponse struct {
 // records slice clears all local records.
 type SetRecordsRequest struct {
 	Records []RecordEntry `json:"records"`
+}
+
+// ClientGroup is a named set of clients that get their own local DNS records
+// (split-horizon views). Networks are source CIDRs matched longest-prefix
+// first; Clients are optional DoH client IDs that break ties between groups
+// whose networks match with equal specificity (the same rule filter.Policy
+// uses, so an ID alone never selects a group). A group's records are answered
+// before the instance's fleet-wide local records, so a group can shadow a
+// global name for its clients only.
+type ClientGroup struct {
+	ID       string        `json:"id" yaml:"id"`
+	Name     string        `json:"name,omitempty" yaml:"name,omitempty"`
+	Networks []string      `json:"networks" yaml:"networks"`                   // CIDR strings
+	Clients  []string      `json:"clients,omitempty" yaml:"clients,omitempty"` // DoH client IDs (prefix optional)
+	Records  []RecordEntry `json:"records" yaml:"records"`
+}
+
+// ClientGroupsResponse is the GET /api/v1/clientgroups payload.
+type ClientGroupsResponse struct {
+	Groups []ClientGroup `json:"groups"`
+}
+
+// SetClientGroupsRequest replaces a blipd instance's client groups. An empty
+// groups slice clears them (every client then uses the fleet-wide records).
+type SetClientGroupsRequest struct {
+	Groups []ClientGroup `json:"groups"`
 }

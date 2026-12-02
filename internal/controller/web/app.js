@@ -101,6 +101,7 @@ const IC = {
   arrow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>',
   globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg>',
   device: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+  users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
   x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   power: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/></svg>',
@@ -119,6 +120,7 @@ const NAV = [
   { id: "filters", label: "DNS Filters", icon: IC.shield, group: "DNS" },
   { id: "upstream", label: "Upstream", icon: IC.globe, group: "DNS" },
   { id: "records", label: "Local Records", icon: IC.book, group: "DNS" },
+  { id: "groups", label: "Client Groups", icon: IC.users, group: "DNS" },
   { id: "settings", label: "Settings", icon: IC.set, group: "System" },
   { id: "ha", label: "High Availability", icon: IC.shield, group: "System" },
 ];
@@ -160,6 +162,7 @@ function go(page, push = true) {
   if (page === "ha") loadHighAvailability();
   if (page === "blocklist" || page === "filters") loadBlocklist();
   if (page === "records") loadRecords();
+  if (page === "groups") { if (groupsDirty) renderGroups(); else loadGroups(); }
   if (page === "filters") renderPolicies();
 }
 
@@ -1060,6 +1063,7 @@ async function renderErrors() {
 /* ---------- local records ---------- */
 let savedRecords = [];     // fleet-wide local DNS records
 let rEditIndex = -1;       // -1 = adding, >=0 = editing an existing record
+let rGroupIndex = -1;      // -1 = fleet-wide records, >=0 = a draft client group
 
 function recordTypeLabel(t) { return esc(t || "A"); }
 function recordValuePlaceholder(t) {
@@ -1111,6 +1115,7 @@ async function saveRecords() {
 function openRecordModal(idx) {
   const modal = $("modal-record");
   const inputs = { domain: $("r-domain"), type: $("r-type"), value: $("r-value"), ttl: $("r-ttl") };
+  rGroupIndex = -1;
   if (idx >= 0) {
     rEditIndex = idx;
     $("r-modal-title").textContent = "Edit Record";
@@ -1130,6 +1135,29 @@ function openRecordModal(idx) {
   show("modal-record");
 }
 
+// Group records reuse the same modal: rGroupIndex selects the draft group and
+// rEditIndex the record inside it.
+function openGroupRecordModal(gi, ri) {
+  const g = groupDraft[gi];
+  if (!g) return;
+  rGroupIndex = gi;
+  rEditIndex = ri;
+  $("r-modal-title").textContent = ri >= 0 ? "Edit Group Record" : "Add Group Record";
+  if (ri >= 0) {
+    const r = (g.records || [])[ri] || {};
+    $("r-domain").value = r.domain || "";
+    $("r-type").value = r.type || "A";
+    $("r-value").value = r.value || "";
+    $("r-ttl").value = r.ttl > 0 ? r.ttl : "";
+  } else {
+    $("r-domain").value = "";
+    $("r-type").value = "A";
+    $("r-value").value = "";
+    $("r-ttl").value = "";
+  }
+  show("modal-record");
+}
+
 function saveRecord() {
   const domain = ($("r-domain").value || "").trim();
   const typ = $("r-type").value;
@@ -1141,6 +1169,18 @@ function saveRecord() {
   }
   const ttl = ttlStr === "" ? 0 : Math.max(0, parseInt(ttlStr, 10));
   const rec = { domain, type: typ, value, ttl };
+  if (rGroupIndex >= 0) {
+    const g = groupDraft[rGroupIndex];
+    if (!g) { hide("modal-record"); return; }
+    const recs = [...(g.records || [])];
+    if (rEditIndex >= 0) recs[rEditIndex] = rec;
+    else recs.push(rec);
+    g.records = recs;
+    hide("modal-record");
+    renderGroups();
+    markGroupsDirty();
+    return;
+  }
   if (rEditIndex >= 0) {
     savedRecords[rEditIndex] = rec;
   } else {
@@ -1178,6 +1218,221 @@ $("r-tbody").addEventListener("click", (e) => {
       savedRecords = savedRecords.filter((_, k) => k !== i);
       renderRecords();
       saveRecords();
+    });
+  }
+});
+
+/* ---------- client groups (split-horizon records) ---------- */
+let groupDraft = [];       // working copy of the fleet-wide client groups
+let groupsDirty = false;
+
+function newGroupID() {
+  return "g" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+// Accept newline, comma or space separated CIDRs / client IDs.
+function parseGroupList(v) {
+  return String(v || "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+function markGroupsDirty() {
+  groupsDirty = true;
+  $("g-dirty").classList.remove("hidden");
+}
+
+function isPublicDoh(g) {
+  const anyNet = (g.networks || []).some((n) => {
+    const v = String(n).trim();
+    // Any /0 parses to the catch-all mask, including "0.0.0.1/0".
+    return v === "*" || v.endsWith("/0");
+  });
+  const anyDoh = (g.clients || []).some((c) => {
+    const v = String(c).trim();
+    return v === "*" || v === "/dns-query/*";
+  });
+  return anyNet && anyDoh;
+}
+
+function renderGroups() {
+  const list = $("g-list");
+  $("g-count").textContent = groupDraft.length + (groupDraft.length === 1 ? " group" : " groups");
+  if (!groupDraft.length) {
+    list.innerHTML = `<div class="panel"><div class="empty"><div class="empty-ic">${IC.users}</div><h4>No client groups</h4><p>Click "Add Group" to give a set of clients their own local DNS records.</p></div></div>`;
+    return;
+  }
+  list.innerHTML = groupDraft.map((g, i) => {
+    const recs = g.records || [];
+    const publicDoh = isPublicDoh(g);
+    const rows = recs.length ? recs.map((r, ri) => `<tr>
+        <td><span class="mono">${esc(r.domain)}</span></td>
+        <td>${esc(r.type || "A")}</td>
+        <td><span class="mono">${esc(r.value)}</span></td>
+        <td class="num mono">${r.ttl > 0 ? esc(r.ttl) : "—"}</td>
+        <td><div class="row-actions">
+          <button class="icon-btn" data-g-act="edit-rec" data-gi="${i}" data-ri="${ri}" title="Edit">${IC.edit}</button>
+          <button class="icon-btn" data-g-act="del-rec" data-gi="${i}" data-ri="${ri}" title="Delete">${IC.trash}</button>
+        </div></td>
+      </tr>`).join("") : `<tr class="empty-row"><td colspan="5" style="color:var(--faint); padding:12px">No records in this group yet — its members fall through to the fleet-wide records.</td></tr>`;
+    return `<div class="panel g-card">
+      <div class="panel-head">
+        <input class="input g-name" data-gi="${i}" data-g-field="name" value="${esc(g.name || "")}" maxlength="80" placeholder="Group name (e.g. Kids devices)"/>
+        <span class="spacer"></span>
+        <span class="badge warn${publicDoh ? "" : " hidden"}" data-public-badge title="Matches every DoH client that can reach this listener. Client IDs are self-asserted; restrict with allowed_networks.">public DoH</span>
+        <span class="badge accent">${recs.length} record${recs.length === 1 ? "" : "s"}</span>
+        <button class="icon-btn" data-g-act="del-group" data-gi="${i}" title="Delete group">${IC.trash}</button>
+      </div>
+      <div class="panel-body">
+        <div class="form-grid">
+          <div class="field">
+            <label>Client networks <span class="faint">CIDR or * · one per line</span></label>
+            <textarea class="input g-networks" data-gi="${i}" data-g-field="networks" rows="2" placeholder="192.168.1.0/24   ·   * = all clients">${esc((g.networks || []).join("\n"))}</textarea>
+          </div>
+          <div class="field">
+            <label>DoH client IDs <span class="faint">optional · * = all DoH</span></label>
+            <input class="input g-clients" data-gi="${i}" data-g-field="clients" value="${esc((g.clients || []).join(", "))}" placeholder="kids-tablet   ·   * = all DoH"/>
+            <span class="hint">Only breaks ties between equally specific networks; IDs are self-asserted.</span>
+          </div>
+        </div>
+        <div class="row">
+          <label class="faint" style="font-size:12px">Records for this group</label>
+          <span class="right"></span>
+          <button class="btn btn-sm" data-g-act="add-rec" data-gi="${i}">+ Add record</button>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Domain</th><th>Type</th><th>Value</th><th>TTL</th><th style="width:100px"></th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadGroups() {
+  try {
+    const res = await API("/api/client-groups");
+    const d = await res.json();
+    groupDraft = (d.groups || []).map((g) => ({
+      id: g.id,
+      name: g.name || "",
+      networks: [...(g.networks || [])],
+      clients: [...(g.clients || [])],
+      records: (g.records || []).map((r) => ({ ...r })),
+    }));
+    groupsDirty = false;
+    $("g-dirty").classList.add("hidden");
+    $("g-save-status").textContent = "";
+    renderGroups();
+  } catch (e) { toast("failed to load client groups: " + e.message, "err"); }
+}
+
+// The wire shape of the current draft. Used by saveGroups and by the
+// post-save comparison, so an edit made while the PUT was in flight is not
+// silently dropped when the response lands.
+function draftGroups() {
+  return groupDraft.map((g) => ({
+    id: g.id,
+    name: (g.name || "").trim(),
+    networks: (g.networks || []).map((s) => s.trim()).filter(Boolean),
+    clients: (g.clients || []).map((s) => s.trim()).filter(Boolean),
+    records: (g.records || []).map((r) => ({ domain: r.domain, type: r.type, value: r.value, ttl: r.ttl || 0 })),
+  }));
+}
+
+async function saveGroups() {
+  const btn = $("g-save");
+  if (btn.disabled) return;
+  const groups = draftGroups();
+  const sentJSON = JSON.stringify(groups);
+  const st = $("g-save-status");
+  st.textContent = "saving…";
+  btn.disabled = true;
+  try {
+    const r = await API("/api/client-groups", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ groups }) });
+    const d = await r.json();
+    const applied = d.applied || {};
+    const ids = Object.keys(applied);
+    const ok = ids.filter((k) => applied[k] === "ok").length;
+    const failed = ids.filter((k) => applied[k] !== "ok");
+    // Keep the live draft: the operator can edit while the PUT is in flight.
+    const stillDirty = JSON.stringify(draftGroups()) !== sentJSON;
+    groupsDirty = stillDirty;
+    $("g-dirty").classList.toggle("hidden", !stillDirty);
+    if (!stillDirty) renderGroups();
+    st.textContent = (ids.length ? `saved on blipc · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "") : "saved on blipc · no instance to push to yet") + (stillDirty ? " · newer edits unsaved" : "");
+    toast("client groups saved" + (ids.length ? ` (${ok}/${ids.length})` : ""), failed.length ? "err" : "ok");
+  } catch (e) { st.textContent = ""; toast("save failed: " + e.message, "err"); }
+  finally { btn.disabled = false; }
+}
+
+// A browser reload/close is the one navigation the in-app confirm cannot
+// catch; keep the native prompt while the draft has unsaved edits.
+window.addEventListener("beforeunload", (e) => {
+  if (groupsDirty) { e.preventDefault(); e.returnValue = ""; }
+});
+
+$("g-add-btn").onclick = () => {
+  let id;
+  do { id = newGroupID(); } while (groupDraft.some((g) => g.id === id));
+  groupDraft = [...groupDraft, { id, name: "", networks: [], clients: [], records: [] }];
+  renderGroups();
+  markGroupsDirty();
+  const inputs = document.querySelectorAll("#g-list .g-name");
+  if (inputs.length) inputs[inputs.length - 1].focus();
+};
+$("g-refresh").onclick = () => {
+  if (groupsDirty) {
+    confirmDialog("Discard unsaved changes?", "Reload the client groups from blipc and lose your edits?", loadGroups);
+    return;
+  }
+  loadGroups();
+};
+$("g-save").onclick = saveGroups;
+
+// Live-edit the draft without re-rendering (a re-render would steal focus).
+$("g-list").addEventListener("input", (e) => {
+  const el = e.target.closest("[data-g-field]");
+  if (!el) return;
+  const gi = parseInt(el.dataset.gi, 10);
+  const g = groupDraft[gi];
+  if (!g) return;
+  const field = el.dataset.gField;
+  if (field === "name") g.name = el.value;
+  else if (field === "networks") g.networks = parseGroupList(el.value);
+  else if (field === "clients") g.clients = parseGroupList(el.value);
+  // Keep the public-DoH warning live: inputs are edited without a re-render
+  // (to preserve focus), so recompute just the badge.
+  const card = el.closest(".g-card");
+  const badge = card && card.querySelector("[data-public-badge]");
+  if (badge) badge.classList.toggle("hidden", !isPublicDoh(g));
+  markGroupsDirty();
+});
+
+$("g-list").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-g-act]");
+  if (!b) return;
+  const gi = parseInt(b.dataset.gi, 10);
+  const g = groupDraft[gi];
+  if (!g) return;
+  const act = b.dataset.gAct;
+  if (act === "add-rec") {
+    openGroupRecordModal(gi, -1);
+  } else if (act === "edit-rec") {
+    openGroupRecordModal(gi, parseInt(b.dataset.ri, 10));
+  } else if (act === "del-rec") {
+    const ri = parseInt(b.dataset.ri, 10);
+    const rec = (g.records || [])[ri];
+    confirmDialog("Delete record?", `Remove ${rec ? rec.domain : "this record"} from this group?`, () => {
+      g.records = (g.records || []).filter((_, k) => k !== ri);
+      renderGroups();
+      markGroupsDirty();
+    });
+  } else if (act === "del-group") {
+    confirmDialog("Delete client group?", `Delete ${g.name || g.id}? Its members will use the fleet-wide records again.`, () => {
+      groupDraft = groupDraft.filter((_, k) => k !== gi);
+      renderGroups();
+      markGroupsDirty();
     });
   }
 });

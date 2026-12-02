@@ -168,11 +168,17 @@ type Fleet struct {
 	qlRetentionHours  int                          // how long query log entries are kept (0 = 24h default)
 	trustedProxies    []string                     // reverse-proxy CIDRs/IPs trusted for X-Forwarded-* (controller-local)
 	records           []control.RecordEntry        // fleet-wide local DNS records
-	haCluster         control.HACluster            // LAN two-node VRRP desired state
-	releaseChannel    string                       // stable or dev
-	updateMu          sync.Mutex
-	updateJob         UpdateJobStatus
-	release           *releaseCheck
+	clientGroups      []control.ClientGroup        // per-client-group local DNS records (split-horizon views)
+	// clientGroupsInvalid marks a loaded set that failed validation. The set
+	// is kept in memory and on disk (so a typo is recoverable) but nothing
+	// pushes it until a valid UI save replaces it.
+	clientGroupsInvalid bool
+	clientGroupsSum     uint64            // cached ClientGroupsHash (recomputed on set)
+	haCluster           control.HACluster // LAN two-node VRRP desired state
+	releaseChannel      string            // stable or dev
+	updateMu            sync.Mutex
+	updateJob           UpdateJobStatus
+	release             *releaseCheck
 }
 
 func (f *Fleet) ReleaseChannel() string {
@@ -2452,6 +2458,149 @@ func (f *Fleet) maybePushRecords(ctx context.Context, i *Instance, reported *con
 	}
 }
 
+// ClientGroups returns the fleet-wide client groups (deep copy).
+func (f *Fleet) ClientGroups() []control.ClientGroup {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return control.CloneClientGroups(f.clientGroups)
+}
+
+// SetClientGroupsDefault records the fleet-wide client groups without
+// persisting or distributing them. Used at startup from the controller config;
+// the poll reconcile distributes them to instances as they are added. Like
+// SetRecordsDefault it never calls saveConfig, so a startup that runs before
+// the instance Add loop cannot persist an empty fleet over the configured
+// instances.
+func (f *Fleet) SetClientGroupsDefault(groups []control.ClientGroup) {
+	sum := control.ClientGroupsHash(groups)
+	f.mu.Lock()
+	f.clientGroups = control.CloneClientGroups(groups)
+	f.clientGroupsSum = sum
+	f.mu.Unlock()
+}
+
+// SetClientGroupsInvalid marks the current loaded set as failing validation.
+// The set is preserved (saveConfig keeps writing it, and the UI can show it)
+// but the reconcilers stop pushing it until a valid save clears the flag.
+func (f *Fleet) SetClientGroupsInvalid() {
+	f.mu.Lock()
+	f.clientGroupsInvalid = true
+	f.mu.Unlock()
+}
+
+// SetClientGroups records the fleet-wide client groups, persists them, and
+// pushes them to every adopted instance. Returns the per-instance outcome.
+func (f *Fleet) SetClientGroups(ctx context.Context, groups []control.ClientGroup) (map[string]string, error) {
+	sum := control.ClientGroupsHash(groups)
+	f.mu.Lock()
+	f.clientGroups = control.CloneClientGroups(groups)
+	f.clientGroupsSum = sum
+	f.mu.Unlock()
+	if err := f.persist("client groups"); err != nil {
+		// Keep a prior invalid flag: memory is ahead of disk, and the new set
+		// must not be pushed until it is actually persisted.
+		return nil, err
+	}
+	f.mu.Lock()
+	f.clientGroupsInvalid = false
+	f.mu.Unlock()
+	return f.pushClientGroups(ctx), nil
+}
+
+// clientGroupsUnpushable reports whether the loaded set is known-invalid and
+// must not be pushed until an operator save replaces it.
+func (f *Fleet) clientGroupsUnpushable() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.clientGroupsInvalid
+}
+
+// clientGroupsHash returns a stable checksum of the fleet-wide client groups
+// for reconciliation (an empty list hashes to 0).
+func (f *Fleet) clientGroupsHash() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	// Cached: hashing every group record inside each instance's poll was the
+	// same O(n log n) cost the blipd side already removed.
+	return f.clientGroupsSum
+}
+
+// pushClientGroups distributes the fleet-wide client groups to every adopted
+// instance.
+func (f *Fleet) pushClientGroups(ctx context.Context) map[string]string {
+	// One snapshot for the whole fan-out: it is read-only in the clients, so
+	// every instance gets the same set even if an edit races the push.
+	want := f.ClientGroups()
+	return f.fanOut(ctx, func(ictx context.Context, i *Instance) string {
+		if err := i.ctl().SetClientGroups(ictx, want); err != nil {
+			return err.Error()
+		}
+		// A success proves the endpoint exists: clear any 404 backoff so a
+		// node upgraded mid-window converges immediately.
+		i.mu.Lock()
+		i.groupsRetryAfter = time.Time{}
+		i.mu.Unlock()
+		return "ok"
+	})
+}
+
+// maybePushClientGroups converges an instance's client groups when it reports
+// a divergent hash — e.g. after a restart it reverted to its own (empty)
+// config. An older blipd that does not implement the endpoint answers 404;
+// that is logged and retried on the next poll (the fleet keeps working with
+// the fleet-wide records until the node is upgraded).
+func (f *Fleet) maybePushClientGroups(ctx context.Context, i *Instance, reported *control.StatsResponse) {
+	f.mu.RLock()
+	invalid := f.clientGroupsInvalid
+	f.mu.RUnlock()
+	if invalid {
+		// Keep the loaded set on disk and let the operator fix it; pushing a
+		// known-invalid set would only produce a 400 (or clear instances).
+		return
+	}
+	wantHash := f.clientGroupsHash()
+	repHash := uint64(0)
+	if reported != nil {
+		repHash = reported.GroupsHash
+	}
+	if repHash != 0 {
+		// A node reporting a group hash proves the endpoint exists, so a
+		// stale 404 window must not delay a real update (including a clear).
+		i.mu.Lock()
+		i.groupsRetryAfter = time.Time{}
+		i.mu.Unlock()
+	}
+	if repHash == wantHash || !i.hasToken() {
+		return
+	}
+	now := f.now()
+	i.mu.RLock()
+	retryAfter := i.groupsRetryAfter
+	i.mu.RUnlock()
+	if now.Before(retryAfter) {
+		return
+	}
+	want := f.ClientGroups()
+	err := i.ctl().SetClientGroups(ctx, want)
+	if err != nil {
+		// A pre-groups blipd answers 404 (its mux has no route). Back off so
+		// a mixed-version fleet does not retry and log every poll. The window
+		// is short and any successful push clears it, so an upgraded node
+		// converges on the next poll instead of waiting out a long timer.
+		var se *control.StatusError
+		if errors.As(err, &se) && se.Status == 404 {
+			i.mu.Lock()
+			i.groupsRetryAfter = now.Add(5 * time.Minute)
+			i.mu.Unlock()
+		}
+		log.Printf("blipc: reconcile client groups for %q: %q", i.id(), err)
+		return
+	}
+	i.mu.Lock()
+	i.groupsRetryAfter = time.Time{}
+	i.mu.Unlock()
+}
+
 // pushInstance sends one instance's effective config to it.
 func (f *Fleet) pushConfigs(ctx context.Context) map[string]string {
 	// Snapshot effective policies once under a single RLock instead of per
@@ -2502,6 +2651,7 @@ func (f *Fleet) pushInstance(ctx context.Context, id string) map[string]string {
 	wantDNSSEC := f.effectiveDNSSEC(id)
 	wantACL := f.effectiveAllowedNetworks(id)
 	wantRecs := f.effectiveRecords(id)
+	wantGroups := control.CloneClientGroups(f.clientGroups)
 	wantServers, wantRoutes, wantBootstrap := f.effectiveUpstream(id)
 	f.mu.RUnlock()
 	res := map[string]string{id: "ok"}
@@ -2524,7 +2674,7 @@ func (f *Fleet) pushInstance(ctx context.Context, id string) map[string]string {
 		errs = append(errs, msg)
 		mu.Unlock()
 	}
-	wg.Add(8)
+	wg.Add(9)
 	go func() {
 		defer wg.Done()
 		if err := i.ctl().SetDoHHTTPAddr(ctx, wantDoH); err != nil {
@@ -2564,6 +2714,21 @@ func (f *Fleet) pushInstance(ctx context.Context, id string) map[string]string {
 		if err := i.ctl().SetRecords(ctx, wantRecs); err != nil {
 			addErr("records: " + err.Error())
 		}
+	}()
+	go func() {
+		defer wg.Done()
+		// Nothing to clear on a freshly added instance; skipping the empty
+		// push also avoids a 404 noise loop against older blipd builds.
+		if len(wantGroups) == 0 || f.clientGroupsUnpushable() {
+			return
+		}
+		if err := i.ctl().SetClientGroups(ctx, wantGroups); err != nil {
+			addErr("client groups: " + err.Error())
+			return
+		}
+		i.mu.Lock()
+		i.groupsRetryAfter = time.Time{}
+		i.mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
@@ -3983,6 +4148,7 @@ func (f *Fleet) saveConfig() error {
 		BlocklistUpdateHours   int                   `yaml:"blocklist_update_hours"`
 		Instances              []InstanceConfig      `yaml:"instances"`
 		Records                []control.RecordEntry `yaml:"records"`
+		ClientGroups           []control.ClientGroup `yaml:"client_groups"`
 		HACluster              control.HACluster     `yaml:"high_availability"`
 		ReleaseChannel         string                `yaml:"release_channel"`
 	}
@@ -4025,6 +4191,7 @@ func (f *Fleet) saveConfig() error {
 	qlRetention := f.qlRetentionHours
 	trusted := append([]string(nil), f.trustedProxies...)
 	recs := append([]control.RecordEntry(nil), f.records...)
+	clientGroups := control.CloneClientGroups(f.clientGroups)
 	ha := f.haCluster
 	relChannel := f.releaseChannel
 	if !control.ValidUpdateChannel(relChannel) {
@@ -4067,6 +4234,7 @@ func (f *Fleet) saveConfig() error {
 	f.blMu.Unlock()
 	cfg.BlocklistUpdateHours = autoHours
 	cfg.Records = recs
+	cfg.ClientGroups = clientGroups
 	cfg.HACluster = ha
 	cfg.ReleaseChannel = relChannel
 

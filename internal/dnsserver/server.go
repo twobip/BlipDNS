@@ -231,6 +231,7 @@ func New(cfg Config) (*Server, error) {
 	ctrl.SetLocalResolverController(s)
 	ctrl.SetCacheController(s)
 	ctrl.SetRecordController(s)
+	ctrl.SetClientGroupController(s)
 	// Keepalived/VRRP is wired by cmd/blipd after the server is constructed,
 	// because the manager belongs to the host rather than the DNS query path.
 	// Seed the rate limit from config (controller can override later).
@@ -1401,7 +1402,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// and pair it with the cache generation under the same lock.
 	pool, cacheGen := s.safePoolGen()
 	if s.rec != nil {
-		if recResp, ok := s.rec.Lookup(req); ok {
+		if recResp, ok := s.rec.LookupFor(req, clientIP, clientID, proto == control.ProtoDoH); ok {
 			// M2 AD: local records are not DNSSEC-validated; clear AD.
 			if recResp != nil {
 				recResp.AuthenticatedData = false
@@ -2238,4 +2239,31 @@ func (s *Server) RecordsHash() uint64 {
 		return 0
 	}
 	return s.rec.Hash()
+}
+
+// SetClientGroups replaces the instance's client groups (implements
+// control.ClientGroupController). Called by the management API when the
+// controller pushes the fleet-wide group set.
+func (s *Server) SetClientGroups(groups []control.ClientGroup) error {
+	if s.rec == nil {
+		return nil
+	}
+	return s.rec.SetClientGroups(groups)
+}
+
+// GetClientGroups returns the instance's current client groups.
+func (s *Server) GetClientGroups() ([]control.ClientGroup, error) {
+	if s.rec == nil {
+		return nil, nil
+	}
+	return s.rec.GetClientGroups()
+}
+
+// GroupsHash returns a checksum of the current client groups for the
+// management API stats readback (so the controller can detect drift).
+func (s *Server) GroupsHash() uint64 {
+	if s.rec == nil {
+		return 0
+	}
+	return s.rec.GroupsHash()
 }

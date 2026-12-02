@@ -193,6 +193,23 @@ body.sidebar-collapsed .main { margin-left: 60px; }
 .input::placeholder { color: var(--faint); }
 .input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79,140,255,.15); }
 
+/* Client Groups: a textarea of CIDRs + stacked group cards. */
+#view-groups textarea.input { resize: vertical; min-height: 52px; line-height: 1.45; font-family: var(--mono); font-size: 12.5px; }
+#view-groups { max-width: 1180px; }
+#g-list { display: flex; flex-direction: column; gap: 14px; }
+.g-card .panel-head { padding: 12px 18px; }
+.g-card .panel-body { padding: 14px 18px 18px; gap: 12px; }
+.g-card .form-grid { grid-template-columns: 1.1fr 1fr; }
+/* The group name reads as the card title: borderless until hover/focus. */
+.g-name { max-width: 340px; padding: 6px 10px; font-size: 13px; font-weight: 550; background: transparent; border-color: transparent; }
+.g-name:hover { background: var(--surface); border-color: var(--border); }
+.g-name:focus { background: var(--surface); }
+.g-meta { display: inline-flex; align-items: center; gap: 10px; font-size: 12px; line-height: 1; }
+/* Count + unsaved badge + status + Save stay together and right-aligned, so
+   a narrow window wraps the whole action group instead of stranding Save. */
+.g-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 1000px) { .g-card .form-grid { grid-template-columns: 1fr; } }
+
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field .select { width: 100%; min-width: 0; }
 .field label { font-size: 12px; font-weight: 550; color: var(--text-2); }
