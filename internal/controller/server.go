@@ -236,9 +236,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/events", api(s.handleEvents))
 	mux.HandleFunc("/api/health", api(s.handleHealth))
 	mux.HandleFunc("/api/records", api(s.handleRecords))
-	mux.HandleFunc("/api/settings", api(s.handleSettings))        // fleet-wide default config
-	mux.HandleFunc("/api/setup/listen", api(s.handleSetupListen)) // dashboard bind address (setup wizard)
-	mux.HandleFunc("/api/update", api(s.handleSelfUpdate))        // controller self-update
+	mux.HandleFunc("/api/client-groups", api(s.handleClientGroups)) // split-horizon per-client records
+	mux.HandleFunc("/api/settings", api(s.handleSettings))          // fleet-wide default config
+	mux.HandleFunc("/api/setup/listen", api(s.handleSetupListen))   // dashboard bind address (setup wizard)
+	mux.HandleFunc("/api/update", api(s.handleSelfUpdate))          // controller self-update
 	mux.HandleFunc("/api/high-availability", api(s.handleHighAvailability))
 	mux.HandleFunc("/api/cache/purge", api(s.handleCachePurge))
 
@@ -513,13 +514,14 @@ func readScopeDenied(path string) bool {
 		"/api/high-availability",
 		// Fleet configuration and topology: instance management URLs,
 		// upstream servers/routes/bootstrap, trusted proxies, client CIDR
-		// policy, local records, the manual block/allow lists and full
+		// policy, local records and client groups, the manual block/allow lists and full
 		// blocklist export, and the DoH mobileconfig all disclose
 		// infrastructure a dashboard-read key has no need for.
 		"/api/settings",
 		"/api/instances",
 		"/api/instances/update",
 		"/api/records",
+		"/api/client-groups",
 		"/api/blocklist",
 		"/api/blocklist/export",
 		"/api/blocklist/sources",
@@ -1221,6 +1223,51 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]interface{}{"ok": true, "applied": applied})
 	case http.MethodDelete:
 		applied, err := s.fleet.SetRecords(r.Context(), nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]interface{}{"ok": true, "applied": applied})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleClientGroups manages the fleet-wide client groups: named sets of
+// client CIDRs whose members get their own local DNS records (split-horizon
+// views). blipd is the runtime store; blipc persists the fleet-wide set and
+// pushes it to every adopted instance, reconciling on poll.
+func (s *Server) handleClientGroups(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		groups := s.fleet.ClientGroups()
+		if groups == nil {
+			groups = []control.ClientGroup{}
+		}
+		writeJSON(w, map[string]interface{}{"groups": groups})
+	case http.MethodPut, http.MethodPost:
+		var req struct {
+			Groups []control.ClientGroup `json:"groups"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Reject bad groups here, not on the instances: blipd refuses the
+		// whole push on one bad group, so one typo would brick the fleet's
+		// group views until fixed.
+		if err := control.ValidateClientGroups(req.Groups); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		applied, err := s.fleet.SetClientGroups(r.Context(), req.Groups)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]interface{}{"ok": true, "applied": applied})
+	case http.MethodDelete:
+		applied, err := s.fleet.SetClientGroups(r.Context(), nil)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

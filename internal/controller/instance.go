@@ -73,6 +73,11 @@ type Instance struct {
 	blPushing    bool      // a blocklist push is in flight
 	blRetryAfter time.Time // earliest time a failed blocklist push may be retried
 	blForeign    bool      // a non-fleet writer changed the instance's list since our last push
+
+	// groupsRetryAfter rate-limits client-group pushes to an instance that
+	// predates the endpoint (404): without it, every 5s poll re-sends a
+	// failing PUT and logs it for as long as the node stays unupgraded.
+	groupsRetryAfter time.Time
 }
 
 // pollInterval is how often the controller polls an instance's health/stats.
@@ -416,7 +421,7 @@ func (i *Instance) poll(ctx context.Context) {
 		// Converge reconcilers concurrently per tick (was 8 sequential RTTs).
 		// Blocklist/HA stay on their own cadence inside maybePush*.
 		var wg sync.WaitGroup
-		wg.Add(9)
+		wg.Add(10)
 		go func() { defer wg.Done(); i.fleet.maybePushConfig(ctx, i, s) }()
 		go func() { defer wg.Done(); i.fleet.maybePushDoH(ctx, i, s) }()
 		go func() { defer wg.Done(); i.fleet.maybePushRateLimit(ctx, i, s) }()
@@ -426,6 +431,7 @@ func (i *Instance) poll(ctx context.Context) {
 		go func() { defer wg.Done(); i.fleet.maybePushUpstream(ctx, i, s) }()
 		go func() { defer wg.Done(); i.fleet.maybePushBlocklist(ctx, i, s) }()
 		go func() { defer wg.Done(); i.fleet.maybePushRecords(ctx, i, s) }()
+		go func() { defer wg.Done(); i.fleet.maybePushClientGroups(ctx, i, s) }()
 		wg.Wait()
 		i.fleet.maybePushHA(ctx, i)
 		// NOTE: the synthetic health_check/POLL query-log row was removed: it

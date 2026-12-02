@@ -142,6 +142,20 @@ func (c *Client) CloseIdleConnections() {
 	}
 }
 
+// StatusError is a non-2xx management API response. Callers that need to
+// branch on the status (e.g. a 404 means this blipd build does not implement
+// an endpoint) can use errors.As instead of matching the formatted message.
+type StatusError struct {
+	Method string
+	Path   string
+	Status int
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("control: %s %s -> %d: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body, out interface{}) error {
 	var rdr io.Reader
 	if body != nil {
@@ -166,7 +180,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out interfac
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("control: %s %s -> %d: %s", method, path, resp.StatusCode, string(b))
+		return &StatusError{Method: method, Path: path, Status: resp.StatusCode, Body: string(b)}
 	}
 	if out != nil {
 		// Cap successful responses so a compromised/malicious instance
@@ -392,6 +406,26 @@ func (c *Client) SetRecords(ctx context.Context, records []RecordEntry) error {
 // ClearRecords removes all local DNS records from the instance.
 func (c *Client) ClearRecords(ctx context.Context) error {
 	return c.do(ctx, http.MethodDelete, "/api/v1/records", nil, nil)
+}
+
+// GetClientGroups returns the instance's client groups and their records.
+func (c *Client) GetClientGroups(ctx context.Context) ([]ClientGroup, error) {
+	var out ClientGroupsResponse
+	if err := c.do(ctx, http.MethodGet, "/api/v1/clientgroups", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Groups, nil
+}
+
+// SetClientGroups replaces the instance's client groups. An empty slice clears
+// them, so every client uses the fleet-wide records.
+func (c *Client) SetClientGroups(ctx context.Context, groups []ClientGroup) error {
+	return c.do(ctx, http.MethodPut, "/api/v1/clientgroups", &SetClientGroupsRequest{Groups: groups}, nil)
+}
+
+// ClearClientGroups removes all client groups from the instance.
+func (c *Client) ClearClientGroups(ctx context.Context) error {
+	return c.do(ctx, http.MethodDelete, "/api/v1/clientgroups", nil, nil)
 }
 
 // HAStatus returns the local keepalived/VRRP status.

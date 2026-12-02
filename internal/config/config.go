@@ -53,7 +53,7 @@ type Config struct {
 	BlocklistURLs            []string                  `yaml:"blocklist_urls"`         // one or more ABP/hosts feeds (Pi-hole style)
 	BlocklistUpdateHours     int                       `yaml:"blocklist_update_hours"` // refresh interval (0 = no auto-refresh)
 	BlocklistCacheFile       string                    `yaml:"blocklist_cache_file"`   // persisted snapshot restored into RAM at startup
-	RecordsCacheFile         string                    `yaml:"records_cache_file"`     // persisted local-record snapshot restored at startup (local names survive a restart without the controller)
+	RecordsCacheFile         string                    `yaml:"records_cache_file"`     // persisted snapshot of local + client-group records restored at startup (local names survive a restart without the controller)
 	Default                  *filter.Policy            `yaml:"default_policy"`
 	Policies                 []*filter.Policy          `yaml:"policies"`
 }

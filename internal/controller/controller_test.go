@@ -197,6 +197,48 @@ func (r *recRec) callCount() int {
 	return len(r.calls)
 }
 
+// groupsCall is one client-groups push observed by groupsRec.
+type groupsCall struct {
+	groups []control.ClientGroup
+}
+
+// groupsRec records every client-groups push to a fake blipd, and reports the
+// current set back from /api/v1/stats so the controller can converge a
+// restarted instance (mirroring recRec).
+type groupsRec struct {
+	mu          sync.Mutex
+	groups      []control.ClientGroup
+	calls       []groupsCall
+	puts        int  // PUT attempts, including 404s
+	unsupported bool // model a pre-groups blipd: answer 404
+}
+
+func (r *groupsRec) applied(groups []control.ClientGroup) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.puts++
+	r.groups = control.CloneClientGroups(groups)
+	r.calls = append(r.calls, groupsCall{groups: control.CloneClientGroups(groups)})
+}
+
+func (r *groupsRec) putCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.puts
+}
+
+func (r *groupsRec) snapshot() []control.ClientGroup {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return control.CloneClientGroups(r.groups)
+}
+
+func (r *groupsRec) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
 // cacheRec records every cache size pushed to a fake blipd, reports the
 // current value back from /api/v1/stats (for reconcile), and mirrors what an
 // explicit purge would drop (fixed, so it is immune to reconcile pushes
@@ -269,6 +311,7 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 	var up *upstreamRec
 	var cache *cacheRec
 	var recCtrl *recRec
+	var groupsCtrl *groupsRec
 	var acl *aclRec
 	var gate *policyGate
 	var dnssec *dnssecRec
@@ -284,6 +327,8 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 			gate = rv
 		case *recRec:
 			recCtrl = rv
+		case *groupsRec:
+			groupsCtrl = rv
 		case *dnssecRec:
 			dnssec = rv
 		}
@@ -327,6 +372,9 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 		}
 		if recCtrl != nil {
 			st.RecordsHash = control.RecordsHash(recCtrl.snapshot())
+		}
+		if groupsCtrl != nil {
+			st.GroupsHash = control.ClientGroupsHash(groupsCtrl.snapshot())
 		}
 		if acl != nil {
 			st.AllowedNetworks = acl.current()
@@ -541,6 +589,48 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 		case http.MethodDelete:
 			if recCtrl != nil {
 				recCtrl.applied(nil)
+			}
+			writeJSONH(w, map[string]bool{"ok": true})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/api/v1/clientgroups", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			var current []control.ClientGroup
+			if groupsCtrl != nil {
+				current = groupsCtrl.snapshot()
+			}
+			writeJSONH(w, control.ClientGroupsResponse{Groups: current})
+		case http.MethodPut, http.MethodPost:
+			if groupsCtrl != nil && groupsCtrl.unsupported {
+				groupsCtrl.mu.Lock()
+				groupsCtrl.puts++
+				groupsCtrl.mu.Unlock()
+				http.NotFound(w, r)
+				return
+			}
+			var req control.SetClientGroupsRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := control.ValidateClientGroups(req.Groups); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if groupsCtrl != nil {
+				groupsCtrl.applied(req.Groups)
+			}
+			writeJSONH(w, map[string]bool{"ok": true})
+		case http.MethodDelete:
+			if groupsCtrl != nil {
+				groupsCtrl.applied(nil)
 			}
 			writeJSONH(w, map[string]bool{"ok": true})
 		default:

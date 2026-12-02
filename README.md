@@ -200,6 +200,47 @@ A `default_policy` applies to clients with no matching network.
 
 `block_action` is one of: `nxdomain` (default), `refused`, `zero`.
 
+## Split-horizon records (client groups)
+
+Client groups give a set of clients their own local `A`/`AAAA`/`CNAME`
+records, so the same name can resolve to different addresses for different
+devices. Manage them in blipc under **Client Groups**:
+
+- **Client networks** — source CIDRs, matched longest-prefix first (same rule
+  as filter policies). At least one is required; `*` matches every client.
+- **DoH client IDs** (optional) — only break ties between groups whose
+  networks match at the same specificity, and the client must also fall
+  inside those networks. An ID alone never selects a group. `*` matches every
+  DoH client and makes the group DoH-only.
+- **Records** — exact and `*.` wildcard names, with a per-record TTL.
+
+To split "all plain DNS" from "all DoH": group A with networks `*` (everyone)
+and group B with networks `*` plus DoH IDs `*` (DoH only). At equal
+specificity B wins for DoH, so plain clients get A and DoH clients get B. A
+more specific CIDR always beats `*`, and a specific DoH client ID beats `*`.
+
+A DoH client ID is self-asserted (it is a path segment, not authentication),
+so `*` in both fields publishes the group's records — and their PTR names — to
+every DoH client that can reach the listener. Restrict that with
+`allowed_networks`, or scope the group with real CIDRs. `*` (or a /0) network
+combined with a specific client ID is rejected: the ID cannot scope a group
+that already matches every address. `*` covers both address families;
+`0.0.0.0/0` and `::/0` cover one family each but are guarded the same way.
+
+Lookup order for a query is: the matching group's records, then the
+fleet-wide local records, then the cache/upstream. A group therefore shadows
+the names it defines for its members while every other local name (and all
+normal forwarding) keeps working. A name the group defines with another type
+alone returns NODATA for the queried type (it does not fall through to the
+fleet-wide record of that type). PTR synthesis is layered the same way, so a
+group's private name is not disclosed to non-members. Groups are fleet-wide
+and pushed to every adopted instance; a restarted instance converges from its
+`records_cache_file` snapshot or the controller's reconcile poll.
+
+Split-horizon example: leave `nas.example.com` out of the fleet-wide records
+and add it only to the LAN group pointing at `192.168.1.10`. LAN clients get
+the private address; everyone else keeps resolving the public one upstream.
+
 ## Controller: blipctl
 
 ```

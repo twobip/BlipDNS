@@ -66,6 +66,7 @@ type config struct {
 	BlocklistUpdateHours   int                         `yaml:"blocklist_update_hours"`
 	Instances              []controller.InstanceConfig `yaml:"instances"`
 	Records                []control.RecordEntry       `yaml:"records"`
+	ClientGroups           []control.ClientGroup       `yaml:"client_groups"`
 	HACluster              control.HACluster           `yaml:"high_availability"`
 	ReleaseChannel         string                      `yaml:"release_channel"`
 }
@@ -188,6 +189,17 @@ func main() {
 	// SetRecords would saveConfig with a still-empty fleet (the instance Add
 	// loop runs below) and permanently wipe the configured instances.
 	fleet.SetRecordsDefault(cfg.Records)
+	// Preserve the configured set even when it fails validation: dropping it
+	// here would rewrite controller.yaml without it and let the reconciler
+	// clear every instance, turning a typo into irreversible data loss. Keep
+	// it, stop pushing it, and let a UI save replace it.
+	fleet.SetClientGroupsDefault(cfg.ClientGroups)
+	if len(cfg.ClientGroups) > 0 {
+		if err := control.ValidateClientGroups(cfg.ClientGroups); err != nil {
+			log.Printf("blipc: client_groups in config are invalid and will not be pushed until fixed in the Client Groups tab: %v", err)
+			fleet.SetClientGroupsInvalid()
+		}
+	}
 	if cfg.HACluster.Enabled {
 		if err := fleet.SetHAClusterDefault(cfg.HACluster); err != nil {
 			log.Printf("blipc: high availability config: %v", err)

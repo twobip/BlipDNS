@@ -8,7 +8,7 @@
   - `blipctl` (`cmd/blipctl`) — CLI controller that drives fleets of `blipd` instances over their management API using a bearer token.
 
 ## Layout worth knowing
-- `internal/dnsserver` — unified query path: **filter → cache → upstream**. Owns the rate limiter and both DoH listeners.
+- `internal/dnsserver` — unified query path: **filter → local records (client-group view, then fleet-wide) → cache → upstream**. Owns the rate limiter and both DoH listeners.
 - `internal/control` — **shared** types + the `blipd` management API server `control.Server` and the `control.Client` the controller uses. API contract lives here (request/response structs, routes under `/api/v1/*`).
 - `internal/controller` — the fleet manager (used by `blipc`): pushes policy/blocklist/DoH-addr/rate-limit/upstream to instances, persists `controller.yaml`.
 - `internal/filter` — per-client CIDR policy store (longest-prefix match) + suffix/wildcard domain matching. Allowlist beats blocklist.
@@ -52,6 +52,15 @@ Per-server failover timeout flows **blipc UI → controller.yaml → blipd**:
 3. `blipd` management server routes to `control.UpstreamController.SetUpstream` → `dnsserver.Server.SetUpstream` → rebuilds `upstream.NewPool`, which calls `fromServerSpec(sv.Address, timeoutForServer(sv))`.
 4. `timeoutForServer` defaults to 5s when `TimeoutSec == 0`. `NewUDP`/`NewDoH` bake the timeout into their respective client config.
 5. At query time, `MultiResolver.Resolve` tries resolvers in priority order; a `Resolve` call that times out (or errors) marks the server down for the 15s cooldown and moves to the next.
+
+## Architecture flow (client groups / split-horizon records, as a worked example)
+Per-client DNS answers flow **blipc UI → controller.yaml → blipd**:
+1. Operator creates a group on the **Client Groups** page: name, client CIDRs, optional DoH client IDs, and a record set (A/AAAA/CNAME). `PUT /api/client-groups {groups}` validates the whole push (`control.ValidateClientGroups`) and persists `client_groups:` in `controller.yaml`.
+2. `Fleet.SetClientGroups` → `control.Client.SetClientGroups` → `PUT /api/v1/clientgroups {groups}`.
+3. `blipd` management server (`control.Server`) routes to `control.ClientGroupController.SetClientGroups` → `dnsserver.Server.SetClientGroups` → `RecordStore.SetClientGroups`, which compiles each group's networks and records once and swaps them atomically.
+4. At query time `RecordStore.LookupFor(req, clientIP, clientID, doh)` picks the group by longest matching CIDR (a DoH client ID only breaks ties at equal specificity, and only inside a matching network), looks the name up in that group's set, and **falls through to the fleet-wide records** when the group does not define the name. `Networks: ["*"]` is the /0 catch-all (every source address); `Clients: ["*"]` matches every DoH client and makes the group DoH-only, so "all plain" (networks `*` only) and "all DoH" (networks `*` + clients `*`) are two groups, with the DoH one winning the equal-prefix tie. A `*` or /0 network with a *specific* client ID is rejected: an ID cannot scope a group that already matches every address, and IDs are self-asserted, so scope ID groups with CIDRs. A group can therefore shadow a name for its members without hiding every other local name from them.
+5. Group records are local answers, so they bypass the response cache (like all local records) and the cache needs no per-view partition. PTR synthesis is layered the same way, so a group's private name is not disclosed to non-members.
+6. `blipd` reports `groups_hash` (separate from `records_hash`) in `/api/v1/stats`; `blipc` reconciles a restarted instance with `maybePushClientGroups`. The hash is separate so a new controller does not fight an older blipd over a checksum it cannot produce. Groups are fleet-wide: there is no per-instance override.
 
 ## Conventions
 - `control.Server` handlers are registered on a mux in `internal/control/server.go`; add routes there, not ad hoc.
