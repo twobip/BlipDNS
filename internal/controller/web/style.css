@@ -552,9 +552,9 @@ body[data-page="queries"] .stack { flex: 1; min-height: 0; }
 /* ---------- sparkline-ish progress ---------- */
 .meter { width: 60px; height: 5px; border-radius: 4px; background: var(--surface-3); overflow: hidden; display:inline-block; vertical-align: middle; }
 .meter > i { display: block; height: 100%; border-radius: 4px; background: var(--accent-grad); }
-/* Sub-pixel shares would render as 1-2px dots; keep every ranked bar a
-   readable dash so the tail does not look like a different component. */
-.meter > i { min-width: 6px; }
+/* Sub-pixel shares would render as 1-2px dots; floor the tail at one dash
+   width so the bottom of a list reads as one element, not four dot sizes. */
+.meter > i { min-width: 8px; }
 .meter.red > i { background: linear-gradient(135deg, #f76b6b 0%, #ff9a9a 100%); }
 
 /* ============================================================
