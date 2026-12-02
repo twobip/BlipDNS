@@ -264,7 +264,7 @@
           </div>
           <span class="muted" id="inst-count"></span>
           <span class="right"></span>
-          <button class="btn" id="update-instances-btn" title="Clone the latest repository, rebuild blipd, and restart every adopted instance">
+          <button class="btn" id="update-instances-btn" title="Download the selected channel's signed release, install it, and restart every adopted instance">
             Update all
           </button>
           <button class="btn btn-primary" id="add-instance-btn">
@@ -881,7 +881,7 @@
             <div class="panel-head"><h3>Controller Update</h3><span class="spacer"></span><span class="badge" id="s-ctrl-up-badge">—</span></div>
             <div class="panel-body">
               <div class="row" style="gap:8px; align-items:center">
-                <button class="btn" id="s-update-ctrl" title="Clone the configured release channel, rebuild blipc, and restart the controller">Update controller</button>
+                <button class="btn" id="s-update-ctrl" title="Download the signed release for the selected channel, install it, and restart the controller">Update controller</button>
                 <span class="hint" id="s-ctrl-up-status"></span>
               </div>
               <span class="hint">Updates the controller itself from the release channel selected above. The dashboard is briefly unavailable while it restarts.</span>
