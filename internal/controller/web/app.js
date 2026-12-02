@@ -1265,7 +1265,7 @@ function renderGroups() {
   const list = $("g-list");
   $("g-count").textContent = groupDraft.length + (groupDraft.length === 1 ? " group" : " groups");
   if (!groupDraft.length) {
-    list.innerHTML = `<div class="panel"><div class="empty"><div class="empty-ic">${IC.users}</div><h4>No client groups</h4><p>Click "Add Group" to give a set of clients their own local DNS records.</p></div></div>`;
+    list.innerHTML = `<div class="panel g-empty"><div class="empty"><div class="empty-ic">${IC.users}</div><h4>No client groups</h4><p>Click "Add Group" to give a set of clients their own local DNS records.</p></div></div>`;
     return;
   }
   list.innerHTML = groupDraft.map((g, i) => {
