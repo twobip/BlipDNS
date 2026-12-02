@@ -194,6 +194,10 @@ func TestValidateClientGroup(t *testing.T) {
 		{ID: "scoped", Networks: []string{"192.168.1.0/24"}, Clients: []string{"kids", "/dns-query/phone"}},
 		{ID: "flat-v4", Networks: []string{"0.0.0.0/0"}},
 		{ID: "flat-v6", Networks: []string{"::/0"}},
+		{ID: "except-net", Networks: []string{"*", "!10.0.0.0/8"}},
+		{ID: "except-id", Networks: []string{"192.168.1.0/24"}, Clients: []string{"!kids"}},
+		{ID: "except-both", Networks: []string{"*"}, Clients: []string{"*", "!kids"}},
+		{ID: "exclude-only-client", Networks: []string{"192.168.1.0/24"}, Clients: []string{"!kids"}},
 	} {
 		if err := ValidateClientGroup(g); err != nil {
 			t.Errorf("star group %q rejected: %v", g.ID, err)
@@ -227,6 +231,14 @@ func TestValidateClientGroup(t *testing.T) {
 		{ID: "flat-v6-with-id", Networks: []string{"::/0"}, Clients: []string{"kids"}},
 		{ID: "too-many-nets", Networks: manyNets},
 		{ID: "too-many-clients", Networks: []string{"192.168.1.0/24"}, Clients: manyClients},
+		// Exclusions are values, not catch-alls: a bare "!" or "!*" is invalid.
+		{ID: "bare-bang-net", Networks: []string{"!"}},
+		{ID: "bang-star-net", Networks: []string{"!*"}},
+		{ID: "only-exclude-net", Networks: []string{"!10.0.0.0/8"}},
+		{ID: "bare-bang-client", Networks: []string{"*"}, Clients: []string{"!"}},
+		{ID: "bang-star-client", Networks: []string{"*"}, Clients: []string{"!*"}},
+		{ID: "bad-exclude-client", Networks: []string{"192.168.1.0/24"}, Clients: []string{"!bad/id"}},
+		{ID: "space-exclude-client", Networks: []string{"192.168.1.0/24"}, Clients: []string{"!kid s"}},
 		{ID: "bad-rec", Networks: []string{"192.168.1.0/24"}, Records: []RecordEntry{{Domain: "x.lan", Type: "A", Value: "not-an-ip"}}},
 	}
 	for i, g := range bad {
@@ -329,6 +341,16 @@ func TestClientGroupsHashStable(t *testing.T) {
 	c2 := ClientGroup{ID: "c", Networks: []string{"10.0.0.0/8"}, Clients: []string{"kids", "KIDS", "/dns-query/kids"}}
 	if ClientGroupsHash([]ClientGroup{c1}) != ClientGroupsHash([]ClientGroup{c2}) {
 		t.Error("equivalent client IDs hashed differently")
+	}
+	// Exclusions canonicalize too, but never collide with an inclusion.
+	e1 := ClientGroup{ID: "e", Networks: []string{"*", "!10.0.0.1/24"}, Clients: []string{"*", "!KIDS"}}
+	e2 := ClientGroup{ID: "e", Networks: []string{"*", "!10.0.0.0/24", "!10.0.0.0/24"}, Clients: []string{"*", "!/dns-query/kids"}}
+	if ClientGroupsHash([]ClientGroup{e1}) != ClientGroupsHash([]ClientGroup{e2}) {
+		t.Error("equivalent exclusions hashed differently")
+	}
+	inc := ClientGroup{ID: "e", Networks: []string{"*", "10.0.0.0/24"}, Clients: []string{"*", "kids"}}
+	if ClientGroupsHash([]ClientGroup{e1}) == ClientGroupsHash([]ClientGroup{inc}) {
+		t.Error("exclusion collided with an inclusion in the hash")
 	}
 	if ClientGroupsHash(nil) != 0 {
 		t.Error("empty group set should hash to 0")

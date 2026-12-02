@@ -227,6 +227,12 @@ combined with a specific client ID is rejected: the ID cannot scope a group
 that already matches every address. `*` covers both address families;
 `0.0.0.0/0` and `::/0` cover one family each but are guarded the same way.
 
+Prefix a network or DoH client ID with `!` to subtract it from a group:
+`networks: ["*", "!192.168.1.50/32"]` or `clients: ["*", "!kids"]`. The
+excluded client falls through to the next matching group, then the fleet-wide
+records. Exclusions only remove a client from that group; they never grant
+access.
+
 Lookup order for a query is: the matching group's records, then the
 fleet-wide local records, then the cache/upstream. A group therefore shadows
 the names it defines for its members while every other local name (and all

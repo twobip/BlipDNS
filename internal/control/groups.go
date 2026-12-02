@@ -40,12 +40,17 @@ const (
 
 // ValidateClientGroup reports whether g is a servable client group: a unique
 // non-empty ID of [A-Za-z0-9._-], an optional display name, at least one
-// network in Networks (a CIDR or "*" for every source address; a group with
-// no network could never match, since a DoH client ID only breaks ties inside
-// a matching network), non-empty client IDs when any are listed ("*" selects
-// every DoH client), and valid record entries. Both blipd (push backstop)
-// and blipc (input boundary, so one bad group fails the API call instead of
-// bricking every instance push) use this.
+// positive network in Networks (a CIDR or "*" for every source address; a
+// group with no network could never match, since a DoH client ID only breaks
+// ties inside a matching network), non-empty client IDs when any are listed
+// ("*" selects every DoH client), and valid record entries. Both blipd (push
+// backstop) and blipc (input boundary, so one bad group fails the API call
+// instead of bricking every instance push) use this.
+//
+// A network or client ID prefixed with "!" is an exclusion: it subtracts a
+// client from this group (which then falls through to the next group, or to
+// the fleet-wide records). Exclusions never grant access, so they do not
+// weaken the "*"+/specific-ID scope guard below.
 func ValidateClientGroup(g ClientGroup) error {
 	id := strings.TrimSpace(g.ID)
 	if id == "" {
@@ -77,12 +82,18 @@ func ValidateClientGroup(g ClientGroup) error {
 	if len(g.Clients) > maxGroupClients {
 		return fmt.Errorf("group %q: too many DoH client ids: %d > %d", label, len(g.Clients), maxGroupClients)
 	}
-	if len(g.Networks) == 0 {
-		return fmt.Errorf("group %q has no client networks (use \"*\" for all clients)", label)
-	}
 	anyNetwork := false
-	for _, n := range g.Networks {
-		if strings.TrimSpace(n) == "*" {
+	positiveNets := 0
+	for _, raw := range g.Networks {
+		n, exclude, err := splitGroupEntry(raw)
+		if err != nil {
+			return fmt.Errorf("group %q network: %w", label, err)
+		}
+		if n == "*" {
+			if exclude {
+				return fmt.Errorf("group %q: \"!*\" is not a valid network exclusion", label)
+			}
+			positiveNets++
 			anyNetwork = true
 			continue
 		}
@@ -92,25 +103,41 @@ func ValidateClientGroup(g ClientGroup) error {
 		}
 		// A /0 is "every address" spelled as a CIDR; it must fall under the
 		// same scope guard as "*" (0.0.0.0/0 for IPv4, ::/0 for IPv6).
-		if ones, _ := ipnet.Mask.Size(); ones == 0 {
+		if ones, _ := ipnet.Mask.Size(); ones == 0 && !exclude {
 			anyNetwork = true
 		}
+		if !exclude {
+			positiveNets++
+		}
+	}
+	if positiveNets == 0 {
+		return fmt.Errorf("group %q has no client networks (use \"*\" for all clients)", label)
 	}
 	specificClient := false
-	for _, c := range g.Clients {
+	for _, raw := range g.Clients {
+		c, exclude, err := splitGroupEntry(raw)
+		if err != nil {
+			return fmt.Errorf("group %q DoH client id: %w", label, err)
+		}
 		// Accept the documented "/dns-query/<id>" form; the path segment is
-		// what the DoH listener actually yields.
-		id := strings.TrimPrefix(strings.TrimSpace(c), "/dns-query/")
+		// what the DoH listener actually yields. Fold before the "*" test so
+		// "/dns-query/*" is the same selector as "*".
+		id := strings.TrimPrefix(c, "/dns-query/")
 		if id == "*" {
+			if exclude {
+				return fmt.Errorf("group %q: \"!*\" is not a valid DoH client exclusion", label)
+			}
 			continue
 		}
 		if id == "" {
 			return fmt.Errorf("group %q: empty DoH client id", label)
 		}
 		if !validClientID(id) {
-			return fmt.Errorf("group %q: invalid DoH client id %q (want 1-64 of A-Z a-z 0-9 . _ -)", label, c)
+			return fmt.Errorf("group %q: invalid DoH client id %q (want 1-64 of A-Z a-z 0-9 . _ -)", label, raw)
 		}
-		specificClient = true
+		if !exclude {
+			specificClient = true
+		}
 	}
 	// A "*" network already matches every source address. Adding a specific
 	// DoH ID cannot scope it (the ID is self-asserted and only breaks ties),
@@ -129,6 +156,25 @@ func ValidateClientGroup(g ClientGroup) error {
 		}
 	}
 	return nil
+}
+
+// splitGroupEntry strips an optional leading "!" exclusion marker and trims
+// the value. An empty value (a bare "!") is rejected; whitespace inside the
+// value is rejected so a UI token like "! kids" fails loudly instead of
+// becoming a magic two-token exclusion.
+func splitGroupEntry(raw string) (value string, exclude bool, err error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "!") {
+		exclude = true
+		s = strings.TrimSpace(s[1:])
+	}
+	if s == "" {
+		return "", exclude, fmt.Errorf("empty entry %q", raw)
+	}
+	if strings.ContainsAny(s, " \t") {
+		return "", exclude, fmt.Errorf("whitespace in entry %q (write !value)", raw)
+	}
+	return s, exclude, nil
 }
 
 // parseCIDR parses one network entry with an operator-facing error. Unlike a
@@ -218,6 +264,41 @@ func CloneClientGroups(groups []ClientGroup) []ClientGroup {
 	return out
 }
 
+// normalizeGroupNetwork canonicalizes one network entry for hashing, keeping
+// the "!" exclusion marker so an exclusion never collides with an inclusion.
+func normalizeGroupNetwork(raw string) string {
+	s := strings.TrimSpace(raw)
+	neg := strings.HasPrefix(s, "!")
+	if neg {
+		s = strings.TrimSpace(s[1:])
+	}
+	if s != "*" {
+		if _, ipnet, err := net.ParseCIDR(s); err == nil {
+			s = ipnet.String()
+		}
+	}
+	if neg {
+		return "!" + s
+	}
+	return s
+}
+
+// normalizeGroupClient canonicalizes one DoH client entry for hashing.
+func normalizeGroupClient(raw string) string {
+	s := strings.TrimSpace(raw)
+	neg := strings.HasPrefix(s, "!")
+	if neg {
+		s = strings.TrimSpace(s[1:])
+	}
+	if s != "*" {
+		s = strings.ToLower(strings.TrimPrefix(s, "/dns-query/"))
+	}
+	if neg {
+		return "!" + s
+	}
+	return s
+}
+
 // ClientGroupsHash returns a stable checksum of a group set so the controller
 // can detect drift after a restart (mirroring RecordsHash). Groups are sorted
 // by ID and each network/client list is sorted before hashing, so a set is
@@ -240,12 +321,7 @@ func ClientGroupsHash(groups []ClientGroup) uint64 {
 		nets := make([]string, 0, len(g.Networks))
 		seenNets := make(map[string]struct{}, len(g.Networks))
 		for _, raw := range g.Networks {
-			n := strings.TrimSpace(raw)
-			if n != "*" {
-				if _, ipnet, err := net.ParseCIDR(n); err == nil {
-					n = ipnet.String()
-				}
-			}
+			n := normalizeGroupNetwork(raw)
 			if _, dup := seenNets[n]; dup {
 				continue
 			}
@@ -261,12 +337,7 @@ func ClientGroupsHash(groups []ClientGroup) uint64 {
 		// "*" (and case/prefix variants of an ID) hash alike.
 		clients := append([]string(nil), g.Clients...)
 		for i := range clients {
-			id := strings.TrimPrefix(strings.TrimSpace(clients[i]), "/dns-query/")
-			if id == "*" {
-				clients[i] = "*"
-			} else {
-				clients[i] = strings.ToLower(id)
-			}
+			clients[i] = normalizeGroupClient(clients[i])
 		}
 		sort.Strings(clients)
 		prev := ""

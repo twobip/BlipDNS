@@ -298,6 +298,8 @@ func TestSetClientGroupsRejectsInvalid(t *testing.T) {
 		{{ID: "star-id", Networks: []string{"*"}, Clients: []string{"kids"}}},
 		// "/0" is the same guard as "*": every address plus a claimable ID.
 		{{ID: "flat-id", Networks: []string{"0.0.0.0/0"}, Clients: []string{"kids"}}},
+		{{ID: "bang-star", Networks: []string{"*"}, Clients: []string{"!*"}}},
+		{{ID: "only-exclude-net", Networks: []string{"!10.0.0.0/8"}}},
 		// An ID that can never arrive as a /dns-query segment is rejected
 		// instead of silently widening the group to its whole network.
 		{{ID: "bad-id", Networks: []string{"192.168.1.0/24"}, Clients: []string{"kids tablet"}}},
@@ -768,5 +770,75 @@ func TestSetClientGroupsOwnsItsSlices(t *testing.T) {
 	}
 	if got := aIP(t, resp); got != "10.0.0.1" {
 		t.Errorf("caller mutation changed the live record: %q", got)
+	}
+}
+
+// "!id" subtracts one DoH client from the group; everyone else still matches,
+// and the excluded client falls through to the fleet-wide records.
+func TestGroupExcludesDoHClient(t *testing.T) {
+	rs := NewRecordStore()
+	if err := rs.SetRecords([]control.RecordEntry{{Domain: "nas.lan", Type: "A", Value: "203.0.113.10"}}); err != nil {
+		t.Fatal(err)
+	}
+	mustGroups(t, rs, []control.ClientGroup{{
+		ID:       "all-doh",
+		Networks: []string{"*"},
+		Clients:  []string{"*", "!kids"},
+		Records:  []control.RecordEntry{{Domain: "nas.lan", Type: "A", Value: "198.51.100.10"}},
+	}})
+	ip := net.IPv4(192, 168, 1, 5)
+
+	resp, ok := rs.LookupFor(q(t, "nas.lan.", dns.TypeA), ip, "phone", true)
+	if !ok || aIP(t, resp) != "198.51.100.10" {
+		t.Fatalf("non-excluded DoH client = %v, want the group value", resp)
+	}
+	resp, ok = rs.LookupFor(q(t, "nas.lan.", dns.TypeA), ip, "kids", true)
+	if !ok || aIP(t, resp) != "203.0.113.10" {
+		t.Fatalf("excluded DoH client = %v, want the fleet-wide value", resp)
+	}
+	// The all-DoH group is DoH-only, so plain DNS still uses the global record.
+	resp, ok = rs.LookupFor(q(t, "nas.lan.", dns.TypeA), ip, "", false)
+	if !ok || aIP(t, resp) != "203.0.113.10" {
+		t.Fatalf("plain client = %v, want the fleet-wide value", resp)
+	}
+}
+
+// "!CIDR" subtracts a source address from the group.
+func TestGroupExcludesIP(t *testing.T) {
+	rs := NewRecordStore()
+	if err := rs.SetRecords([]control.RecordEntry{{Domain: "nas.lan", Type: "A", Value: "203.0.113.10"}}); err != nil {
+		t.Fatal(err)
+	}
+	mustGroups(t, rs, []control.ClientGroup{{
+		ID:       "lan",
+		Networks: []string{"10.0.0.0/8", "!10.0.0.50/32"},
+		Records:  []control.RecordEntry{{Domain: "nas.lan", Type: "A", Value: "10.0.0.1"}},
+	}})
+	resp, ok := rs.LookupFor(q(t, "nas.lan.", dns.TypeA), net.IPv4(10, 0, 0, 5), "", false)
+	if !ok || aIP(t, resp) != "10.0.0.1" {
+		t.Fatalf("included IP = %v, want the group value", resp)
+	}
+	resp, ok = rs.LookupFor(q(t, "nas.lan.", dns.TypeA), net.IPv4(10, 0, 0, 50), "", false)
+	if !ok || aIP(t, resp) != "203.0.113.10" {
+		t.Fatalf("excluded IP = %v, want the fleet-wide value", resp)
+	}
+}
+
+// An exclusion belongs to one group: another group can still select the
+// excluded client.
+func TestGroupExclusionIsPerGroup(t *testing.T) {
+	rs := NewRecordStore()
+	mustGroups(t, rs, []control.ClientGroup{
+		{ID: "a", Networks: []string{"10.0.0.0/8"}, Clients: []string{"!kids"}, Records: []control.RecordEntry{{Domain: "x.lan", Type: "A", Value: "10.0.0.1"}}},
+		{ID: "b", Networks: []string{"10.0.0.0/8"}, Clients: []string{"kids"}, Records: []control.RecordEntry{{Domain: "x.lan", Type: "A", Value: "10.0.0.2"}}},
+	})
+	ip := net.IPv4(10, 0, 0, 5)
+	resp, ok := rs.LookupFor(q(t, "x.lan.", dns.TypeA), ip, "kids", true)
+	if !ok || aIP(t, resp) != "10.0.0.2" {
+		t.Fatalf("excluded-from-A client = %v, want group B's value", resp)
+	}
+	resp, ok = rs.LookupFor(q(t, "x.lan.", dns.TypeA), ip, "phone", true)
+	if !ok || aIP(t, resp) != "10.0.0.1" {
+		t.Fatalf("other client = %v, want group A's value", resp)
 	}
 }

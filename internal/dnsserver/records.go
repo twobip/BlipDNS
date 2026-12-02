@@ -86,12 +86,14 @@ func newRecordSet() recordSet {
 // compiledGroup is a control.ClientGroup with its networks parsed and its
 // records compiled once at push time.
 type compiledGroup struct {
-	group      control.ClientGroup // raw, for readback/hash
-	nets       []*net.IPNet
-	anyNetwork bool                // Networks contained "*": match any source IP
-	clients    map[string]struct{} // folded DoH client IDs
-	anyClient  bool                // Clients contained "*": match any DoH client
-	set        recordSet
+	group          control.ClientGroup // raw, for readback/hash
+	nets           []*net.IPNet
+	excludeNets    []*net.IPNet        // "!CIDR": subtract these sources from the group
+	anyNetwork     bool                // Networks contained "*": match any source IP
+	clients        map[string]struct{} // folded DoH client IDs
+	excludeClients map[string]struct{} // "!id": subtract these DoH clients from the group
+	anyClient      bool                // Clients contained "*": match any DoH client
+	set            recordSet
 }
 
 // compiledRecord is a RecordEntry with its hot-path parsing done once at
@@ -419,31 +421,55 @@ func compileGroups(groups []control.ClientGroup) ([]compiledGroup, error) {
 	out := make([]compiledGroup, 0, len(groups))
 	for _, g := range groups {
 		cg := compiledGroup{
-			group:   g,
-			clients: make(map[string]struct{}, len(g.Clients)),
-			set:     newRecordSet(),
+			group:          g,
+			clients:        make(map[string]struct{}, len(g.Clients)),
+			excludeClients: make(map[string]struct{}, len(g.Clients)),
+			set:            newRecordSet(),
 		}
-		for _, n := range g.Networks {
-			if strings.TrimSpace(n) == "*" {
-				cg.anyNetwork = true
+		for _, raw := range g.Networks {
+			n := strings.TrimSpace(raw)
+			exclude := strings.HasPrefix(n, "!")
+			if exclude {
+				n = strings.TrimSpace(n[1:])
+			}
+			if n == "*" {
+				if !exclude {
+					cg.anyNetwork = true
+				}
 				continue
 			}
-			_, ipnet, err := net.ParseCIDR(strings.TrimSpace(n))
+			_, ipnet, err := net.ParseCIDR(n)
 			if err != nil {
 				// Validated above; defensive.
-				return nil, fmt.Errorf("group %q: invalid network %q: %w", g.ID, n, err)
+				return nil, fmt.Errorf("group %q: invalid network %q: %w", g.ID, raw, err)
 			}
-			cg.nets = append(cg.nets, ipnet)
+			if exclude {
+				cg.excludeNets = append(cg.excludeNets, ipnet)
+			} else {
+				cg.nets = append(cg.nets, ipnet)
+			}
 		}
-		for _, c := range g.Clients {
+		for _, raw := range g.Clients {
+			c := strings.TrimSpace(raw)
+			exclude := strings.HasPrefix(c, "!")
+			if exclude {
+				c = strings.TrimSpace(c[1:])
+			}
 			// Fold first: "/dns-query/*" is the documented prefix form of
 			// "*", not a literal client ID.
 			c = foldClientID(c)
 			if c == "*" {
-				cg.anyClient = true
+				if !exclude {
+					cg.anyClient = true
+				}
 				continue
 			}
-			if c != "" {
+			if c == "" {
+				continue
+			}
+			if exclude {
+				cg.excludeClients[c] = struct{}{}
+			} else {
 				cg.clients[c] = struct{}{}
 			}
 		}
@@ -481,6 +507,23 @@ func (g *compiledGroup) matchOnes(ip net.IP) int {
 	return best
 }
 
+// excluded reports whether this source address or (already folded) DoH client
+// is subtracted from the group. Exclusions only ever remove a match for this
+// group; another group can still select the client.
+func (g *compiledGroup) excluded(ip net.IP, id string) bool {
+	for _, n := range g.excludeNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	if id != "" {
+		if _, ok := g.excludeClients[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // matchesClient reports whether the group lists this (already folded) DoH
 // client ID. "*" is handled by groupFor, which makes an anyClient group
 // DoH-only.
@@ -513,6 +556,9 @@ func (rs *RecordStore) groupFor(ip net.IP, clientID string, doh bool) *compiledG
 		}
 		ones := g.matchOnes(ip)
 		if ones < 0 {
+			continue
+		}
+		if g.excluded(ip, folded) {
 			continue
 		}
 		if ones > best {

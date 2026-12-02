@@ -275,9 +275,10 @@ type SetRecordsRequest struct {
 // (split-horizon views). Networks are source CIDRs matched longest-prefix
 // first; Clients are optional DoH client IDs that break ties between groups
 // whose networks match with equal specificity (the same rule filter.Policy
-// uses, so an ID alone never selects a group). A group's records are answered
-// before the instance's fleet-wide local records, so a group can shadow a
-// global name for its clients only.
+// uses, so an ID alone never selects a group). A network or client entry
+// prefixed with "!" is an exclusion: it subtracts that client from this group
+// only. A group's records are answered before the instance's fleet-wide local
+// records, so a group can shadow a global name for its clients only.
 type ClientGroup struct {
 	ID       string        `json:"id" yaml:"id"`
 	Name     string        `json:"name,omitempty" yaml:"name,omitempty"`
