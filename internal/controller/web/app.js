@@ -845,11 +845,14 @@ function paintQueryWindow(force) {
   if (!force && start === qWin.start && end === qWin.end && n === qWin.n) return;
   const count = qPage.total > 0 ? qPage.total : n;
   $("q-count").textContent = n + " of " + count + " entries loaded";
-  // A window move is normally one or two rows (slide); a scrollbar jump is
-  // cheaper to rebuild in one parse than to splice row by row.
+  // A window move is normally one or two rows (slide); a jump that skips past
+  // the rendered rows is cheaper to rebuild in one parse than to splice.
   const paged = tb.firstElementChild && tb.firstElementChild.classList.contains("q-pad")
     && tb.lastElementChild.classList.contains("q-pad");
+  // The slide path removes exactly the rows that left the old window, so the new
+  // window must overlap it; without overlap it would run past the spacer rows.
   if (!force && paged && qWin.rowH && qWin.end > qWin.start
+    && start < qWin.end && end > qWin.start
     && Math.abs(start - qWin.start) <= QL_SLIDE) {
     slideQueryWindow(tb, start, end, n, qWin.rowH);
   } else {
