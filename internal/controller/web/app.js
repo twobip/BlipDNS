@@ -313,7 +313,7 @@ function renderTopClients(rows, totalQueries) {
       <div class="grow q-client" style="min-width:0">${clientCellHtml(r)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(r.queries)}</div>
-        <div class="cell-sub" title="${pctText}% of total · ${fmt(r.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(r.queries) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(r.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(r.queries) || 0) / peak * 100 : 0}%"></i></span><span class="pct">${pctText}%</span></div>
       </div>
     </li>`;
   }).join("");
@@ -336,7 +336,7 @@ function renderTopBlocked(domains, totalQueries) {
       <div class="grow q-dom" style="min-width:0" title="${esc(d.domain)}">${esc(d.domain)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(d.blocked)}</div>
-        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.blocked)} of ${fmt(total)} queries"><span class="meter red"><i style="width:${peak ? (Number(d.blocked) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.blocked)} of ${fmt(total)} queries"><span class="meter red"><i style="width:${peak ? (Number(d.blocked) || 0) / peak * 100 : 0}%"></i></span><span class="pct">${pctText}%</span></div>
       </div>
     </li>`;
   }).join("");
@@ -359,7 +359,7 @@ function renderTopDomains(domains, totalQueries) {
       <div class="grow q-dom" style="min-width:0" title="${esc(d.domain)}">${esc(d.domain)}</div>
       <div class="num" style="text-align:right;flex:none">
         <div style="font-variant-numeric:tabular-nums;font-weight:600">${fmt(d.queries)}</div>
-        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(d.queries) || 0) / peak * 100 : 0}%"></i></span> ${pctText}%</div>
+        <div class="cell-sub" title="${pctText}% of total · ${fmt(d.queries)} of ${fmt(total)} queries"><span class="meter"><i style="width:${peak ? (Number(d.queries) || 0) / peak * 100 : 0}%"></i></span><span class="pct">${pctText}%</span></div>
       </div>
     </li>`;
   }).join("");
