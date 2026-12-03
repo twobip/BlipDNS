@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -540,6 +541,109 @@ func TestQueryLogStoreCacheStats(t *testing.T) {
 	}
 	if len(stats) != 0 {
 		t.Fatalf("CacheStats(since) returned %d instances, want 0", len(stats))
+	}
+}
+
+func TestCacheStatsQueryIsWindowScoped(t *testing.T) {
+	store, err := NewQueryLogStore(filepath.Join(t.TempDir(), "querylog.db"))
+	if err != nil {
+		t.Fatalf("NewQueryLogStore: %v", err)
+	}
+	defer store.Close()
+
+	// The cache page runs this query on every load: it must seek the requested
+	// window on the covering index, never scan the instance index (which covers
+	// the whole retention window and does a table lookup per row).
+	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+cacheStatsSQL("", true), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		plan += detail + "\n"
+	}
+	if !strings.Contains(plan, "USING COVERING INDEX idx_query_log_cache_stats (timestamp>?)") {
+		t.Errorf("CacheStats does not seek its window on the covering index:\n%s", plan)
+	}
+}
+
+// insertOneCacheStatRow writes a single cached PASS row for instance "a".
+func insertOneCacheStatRow(t *testing.T, store *QueryLogStore, now time.Time) {
+	t.Helper()
+	if err := store.Insert(context.Background(), QueryLogEntry{Timestamp: now.Add(-time.Minute), Instance: "a", Client: "c", Domain: "example.com", Action: "PASS", Cached: true, DurationUs: 100}); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+}
+
+func TestQueryLogStoreCacheStatsWithoutIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "querylog.db")
+	// A table squatting on the index name makes the real CREATE INDEX fail, so
+	// this exercises the failed-build path end to end, not a faked flag.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE idx_query_log_cache_stats (x INTEGER)`); err != nil {
+		t.Fatalf("plant table: %v", err)
+	}
+	db.Close()
+
+	store, err := NewQueryLogStore(path)
+	if err != nil {
+		t.Fatalf("NewQueryLogStore must survive a failed index build: %v", err)
+	}
+	defer store.Close()
+	if store.hasCacheStatsIndex.Load() {
+		t.Fatal("hasCacheStatsIndex is true although the index could not be created")
+	}
+
+	ctx := context.Background()
+	now := time.Now()
+	insertOneCacheStatRow(t, store, now)
+
+	stats, err := store.CacheStats(ctx, "", now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("CacheStats without the index: %v", err)
+	}
+	if a := stats["a"]; a.Queries != 1 || a.CachedQueries != 1 {
+		t.Errorf("instance a = %+v, want 1/1", a)
+	}
+}
+
+func TestQueryLogStoreCacheStatsRecoversFromDroppedIndex(t *testing.T) {
+	store, err := NewQueryLogStore(filepath.Join(t.TempDir(), "querylog.db"))
+	if err != nil {
+		t.Fatalf("NewQueryLogStore: %v", err)
+	}
+	defer store.Close()
+	if !store.hasCacheStatsIndex.Load() {
+		t.Fatal("fresh store should have built idx_query_log_cache_stats")
+	}
+
+	ctx := context.Background()
+	now := time.Now()
+	insertOneCacheStatRow(t, store, now)
+
+	// Index dropped under a live daemon: the first pinned query fails, and the
+	// store must retry unpinned and clear the flag instead of 502ing forever.
+	if _, err := store.db.Exec("DROP INDEX idx_query_log_cache_stats"); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	stats, err := store.CacheStats(ctx, "", now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("CacheStats after the index vanished: %v", err)
+	}
+	if a := stats["a"]; a.Queries != 1 || a.CachedQueries != 1 {
+		t.Errorf("instance a = %+v, want 1/1", a)
+	}
+	if store.hasCacheStatsIndex.Load() {
+		t.Error("hasCacheStatsIndex still true after the index was dropped")
 	}
 }
 

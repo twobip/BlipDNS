@@ -39,6 +39,10 @@ type QueryLogStore struct {
 	// of distinct domains cannot grow this map without bound.
 	errMu  sync.Mutex
 	errIDs map[upstreamErrKey]int64
+	// hasCacheStatsIndex reports whether idx_query_log_cache_stats exists, so
+	// CacheStats can pin it. Set at init; cleared if the index vanishes while
+	// running (see CacheStats).
+	hasCacheStatsIndex atomic.Bool
 }
 
 // batch limits for the async writer: flushes when a batch fills or the
@@ -287,6 +291,28 @@ func (s *QueryLogStore) TopCachedDomainsCount(ctx context.Context, instance stri
 	return n, nil
 }
 
+// cacheStatsQuery is the window-scoped per-instance aggregate behind the Cache
+// Stats page. cacheStatsSQL pins it to idx_query_log_cache_stats: with a plain
+// `FROM query_log` SQLite prefers idx_query_log_instance to avoid sorting by
+// instance, which scans the whole retention window (7 days) and does a table
+// lookup per row, even for a 1 hour range. The covering index keeps the scan on
+// the requested window and off the fat answers/ips columns.
+const cacheStatsQuery = `SELECT ql.instance, COUNT(*), COALESCE(SUM(CASE WHEN ql.cached = 1 THEN 1 ELSE 0 END), 0), COALESCE(AVG(CASE WHEN ql.cached = 1 AND ql.duration_us > 0 THEN ql.duration_us END), 0), COALESCE(AVG(CASE WHEN ql.cached = 0 AND ql.duration_us > 0 THEN ql.duration_us END), 0) FROM query_log ql WHERE ql.timestamp >= ? AND ql.domain != 'health_check' AND ql.domain != '' AND ql.action = 'PASS'`
+
+// cacheStatsSQL builds the per-instance aggregate, optionally pinned to the
+// covering index. pinned=false is the fallback for a database where that index
+// could not be built: the same numbers from a slower scan, never an error.
+func cacheStatsSQL(instance string, pinned bool) string {
+	q := cacheStatsQuery
+	if pinned {
+		q = strings.Replace(q, "query_log ql", "query_log ql INDEXED BY idx_query_log_cache_stats", 1)
+	}
+	if instance != "" {
+		q += " AND ql.instance = ?"
+	}
+	return q + " GROUP BY ql.instance ORDER BY ql.instance"
+}
+
 // CacheStats returns per-instance cache hit/miss tallies for "pass" (resolved)
 // queries in the time range. Blocked queries and health checks never pass
 // through the cache and are excluded, so the percentage reflects resolved
@@ -294,15 +320,23 @@ func (s *QueryLogStore) TopCachedDomainsCount(ctx context.Context, instance stri
 // Average latencies for cached (hit) and fetched (miss) queries are also
 // returned in microseconds.
 func (s *QueryLogStore) CacheStats(ctx context.Context, instance string, since time.Time) (map[string]InstanceCacheStat, error) {
-	query := `SELECT ql.instance, COUNT(*), COALESCE(SUM(CASE WHEN ql.cached = 1 THEN 1 ELSE 0 END), 0), COALESCE(AVG(CASE WHEN ql.cached = 1 AND ql.duration_us > 0 THEN ql.duration_us END), 0), COALESCE(AVG(CASE WHEN ql.cached = 0 AND ql.duration_us > 0 THEN ql.duration_us END), 0) FROM query_log ql WHERE ql.timestamp >= ? AND ql.domain != 'health_check' AND ql.domain != '' AND ql.action = 'PASS'`
 	args := []interface{}{since}
 	if instance != "" {
-		query += " AND ql.instance = ?"
 		args = append(args, instance)
 	}
-	query += " GROUP BY ql.instance ORDER BY ql.instance"
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// Gate the retry on the value that chose the SQL, not a fresh read: a
+	// concurrent request may already have cleared the flag, and that must not
+	// turn this request into the very error the fallback exists to absorb.
+	pinned := s.hasCacheStatsIndex.Load()
+	rows, err := s.db.QueryContext(ctx, cacheStatsSQL(instance, pinned), args...)
+	if err != nil && pinned && strings.Contains(err.Error(), "no such index") {
+		// The index was dropped or the DB restored underneath us: drop the pin
+		// for good and retry once, so the page degrades to the old slow scan
+		// instead of failing until the next restart.
+		s.hasCacheStatsIndex.Store(false)
+		rows, err = s.db.QueryContext(ctx, cacheStatsSQL(instance, false), args...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +500,21 @@ func NewQueryLogStore(dbPath string) (*QueryLogStore, error) {
 	} {
 		_, _ = db.Exec(col)
 	}
+	// Covering index for the cache-stats page (window-scoped hit/miss + latency
+	// aggregation). Created after the ALTERs above: an old database gains the
+	// cached/duration_us columns only there. Best-effort, like those ALTERs: a
+	// query log without the index is slower, not broken, so a failed build must
+	// never take query logging down with it. Retried on every start until it
+	// succeeds, at roughly 5-10s per million retained rows during which the
+	// listener is not up yet (a restart mid-build discards the progress).
+	var haveCacheStatsIndex int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_query_log_cache_stats'`).Scan(&haveCacheStatsIndex); err == nil && haveCacheStatsIndex == 0 {
+		log.Printf("blipc: building query log cache-stats index (blocks startup, ~5-10s per million retained rows)")
+	}
+	_, cacheIdxErr := db.Exec(`CREATE INDEX IF NOT EXISTS idx_query_log_cache_stats ON query_log(timestamp, action, cached, domain, duration_us, instance)`)
+	if cacheIdxErr != nil {
+		log.Printf("blipc: warning: query log cache-stats index unavailable: %v (cache stats fall back to a slower scan)", cacheIdxErr)
+	}
 
 	// Start cleanup goroutine
 	store := &QueryLogStore{
@@ -473,6 +522,7 @@ func NewQueryLogStore(dbPath string) (*QueryLogStore, error) {
 		buf:  make(chan QueryLogEntry, 4096),
 		stop: make(chan struct{}),
 	}
+	store.hasCacheStatsIndex.Store(cacheIdxErr == nil)
 	store.retention.Store(int64(defaultQueryLogRetention))
 	store.wg.Add(2)
 	go store.batchWriter()

@@ -1947,18 +1947,32 @@ func (s *Server) handleCacheStats(w http.ResponseWriter, r *http.Request) {
 	since := time.Now().Add(-boundedDuration(r, "since", 24*time.Hour, time.Minute, 30*24*time.Hour))
 	topLimit := boundedLimit(r, 50, 200)
 	topOffset := boundedOffset(r)
-	perInstance, err := s.fleet.queryLog.CacheStats(r.Context(), instance, since)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	topCached, err := s.fleet.queryLog.TopCachedDomains(r.Context(), instance, since, topOffset, topLimit)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	topTotal, err := s.fleet.queryLog.TopCachedDomainsCount(r.Context(), instance, since)
-	if err != nil {
+	// The three aggregates are independent full scans of the window; run them
+	// together so the page waits for the slowest one, not their sum. Each
+	// returns a different value, so plain goroutines plus a WaitGroup beat a
+	// helper type here.
+	var (
+		perInstance                map[string]InstanceCacheStat
+		topCached                  []TopCachedDomain
+		topTotal                   int
+		cacheErr, topErr, countErr error
+		wg                         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		perInstance, cacheErr = s.fleet.queryLog.CacheStats(r.Context(), instance, since)
+	}()
+	go func() {
+		defer wg.Done()
+		topCached, topErr = s.fleet.queryLog.TopCachedDomains(r.Context(), instance, since, topOffset, topLimit)
+	}()
+	go func() {
+		defer wg.Done()
+		topTotal, countErr = s.fleet.queryLog.TopCachedDomainsCount(r.Context(), instance, since)
+	}()
+	wg.Wait()
+	if err := errors.Join(cacheErr, topErr, countErr); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
