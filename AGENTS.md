@@ -1,7 +1,7 @@
 # AGENTS.md — BlipDNS
 
 ## What this repo is
-- Go 1.27.4 toolchain (`go.mod`: `go 1.26.0`, `toolchain go1.27.4` — the toolchain bump is the GO-2026-6859 fix), **vendored** (`vendor/`, `go.mod`). No Makefile. CI lives in `.github/workflows/`: `ci.yml` (build/vet/test), `release.yml` (cuts a **signed** release when `VERSION` changes on `master`), `dev-release.yml` (rolling `dev` tag).
+- Go 1.27.4 toolchain (`go.mod`: `go 1.26.0`, `toolchain go1.27.4` — the toolchain bump is the GO-2026-6859 fix), **vendored** (`vendor/`, `go.mod`). No Makefile. CI lives in `.github/workflows/`: `ci.yml` (build/vet/test), `release.yml` (cuts a **signed** release when `VERSION` changes on `master`), `dev-release.yml` (rolling `dev-latest` tag).
 - Three commands, two daemons:
   - `blipd` (`cmd/blipd`) — resolver: classic DNS (UDP/TCP) + DoH (RFC 8484) + management API.
   - `blipc` (`cmd/blipc`) — controller: web dashboard + fleet manager that pushes policy/blocklist/upstream/rate-limit to `blipd` instances over their management API.

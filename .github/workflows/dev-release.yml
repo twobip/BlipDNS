@@ -10,7 +10,7 @@ name: dev-release
 #
 # The VERSION stamp inside stays whatever VERSION says at build time (bumped
 # only on promotion to master), matching the blipc release-check which reads
-# dev/VERSION. The "dev" tag — not the version — is what marks this a dev build.
+# dev/VERSION. The "dev-latest" tag — not the version — is what marks this a dev build.
 
 on:
   push:
@@ -89,7 +89,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Move the "dev" tag to this commit and (re)create the prerelease.
+          # Move the "dev-latest" tag to this commit and (re)create the prerelease.
           gh release delete dev-latest --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
           files=(blipd-linux-amd64 blipc-linux-amd64 blipctl-linux-amd64 blipd-update.sh blipd-install.sh blipd-keepalived.sh blipc-update.sh blipc-install.sh blipd.service blipc.service SHA256SUMS)
           # .sig only exists once RELEASE_SIGNING_KEY is set (signing deferred).
@@ -99,5 +99,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --prerelease \
-            --title "dev (rolling)" \
+            --title "dev-latest (rolling)" \
             --notes "Rolling dev build (commit ${GITHUB_SHA}, VERSION $(cat VERSION))"
