@@ -140,24 +140,25 @@ A node stops using the old tag in one of two ways:
 
 - **Switch the instance to the `stable` channel** (recommended). The updater
   then follows `master/VERSION` and signed `vX.Y.Z` tags and never reads the
-  dev tag. Do it once the next stable release is cut: the downgrade guard
-  refuses a stable version older than the running build, and a dev build from
-  this branch stamps 0.9.0 while `master/VERSION` is still 0.8.0.
-- **Re-run the installer, asking for `dev` explicitly**:
+  dev tag. Do it once stable is at least as new as what the node runs: the
+  updater refuses a stable version older than the current one, and a dev
+  build can carry the next version (0.9.0 against 0.8.0 on master).
+- **Re-run the installer asking for `dev` explicitly**:
   `scripts/install-blipd.sh dev` / `install-blipc.sh dev`, after the next dev
-  build is published. The installer fetches the helper scripts from the
-  release it installs, so the default `stable` channel re-installs whatever
-  `master/VERSION` points at — before 0.9.0 is cut, that release still ships
-  the old `TAG="dev"` helper and the node does not move.
+  build is published. Do not re-run the default `stable` installer before the
+  next stable release is cut: installers have no downgrade guard, so it
+  fetches the current stable release — binary *and* helper — and silently
+  moves the node backwards, stamping the lower version over the dev build.
 
-Check which helper a node is running before deleting anything:
+Check each node's helper before deleting anything:
 
 ```
-grep -h 'TAG=' /usr/local/sbin/blipd-update /usr/local/sbin/blipc-update
+grep -H 'TAG="dev"' /usr/local/sbin/blipd-update /usr/local/sbin/blipc-update 2>/dev/null
 ```
 
-`TAG="dev-latest"` is migrated. Keep the old `dev` tag until every node prints
-the new value; it is frozen, so the old helpers keep resolving. Then:
+Any output means that node still runs the old helper; `TAG="dev-latest"` does
+not match this pattern. Keep the old `dev` tag until every node is silent; it
+is frozen, so the old helpers keep resolving. Then:
 
 ```
 gh release delete dev --cleanup-tag --yes --repo twobip/BlipDNS
