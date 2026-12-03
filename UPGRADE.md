@@ -126,3 +126,26 @@ fingerprint (exact-cert match) and no longer needs the dialled IP in SANs.
 Order matters for a fleet: update `blipc` **first**, then the `blipd` nodes. A
 0.7.0-or-older controller talking to a freshly regenerated cert can drop the
 node until the pin is cleared.
+
+## 8. Dev channel: the rolling release tag is now `dev-latest`
+
+The rolling dev release used a tag named `dev`, which collided with the `dev`
+branch: git resolves tags before branches, so a bare `dev` meant the release
+tag (and `git checkout dev` detached at it). The workflow now publishes
+`dev-latest`; the `dev` branch is untouched.
+
+The old `dev` release is left in place (frozen at the last pre-rename build) so
+nodes installed earlier keep resolving their download URL. Two ways to move a
+node off it:
+
+- switch the instance to the `stable` channel (recommended — it follows
+  `master/VERSION` and signed `vX.Y.Z` tags), or
+- re-run `scripts/install-blipd.sh` / `install-blipc.sh` once per node; that is
+  what replaces `/usr/local/sbin/blipd-update` and `blipc-update`, which carry
+  the tag name.
+
+Delete the old tag only after no node uses the old helpers:
+
+```
+gh release delete dev --cleanup-tag --yes --repo twobip/BlipDNS
+```

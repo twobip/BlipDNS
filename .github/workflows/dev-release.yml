@@ -4,9 +4,9 @@ name: dev-release
 # (plus a manual dispatch), so nodes pointed at the dev channel can fetch the
 # latest build as a small download instead of cloning + building from source.
 #
-# The release uses a moving "dev" tag: each run deletes the old release+tag and
+# The release uses a moving "dev-latest" tag: each run deletes the old release+tag and
 # recreates it at the current commit, so the download URL stays fixed:
-#   https://github.com/twobip/BlipDNS/releases/download/dev/blipd-linux-amd64
+#   https://github.com/twobip/BlipDNS/releases/download/dev-latest/blipd-linux-amd64
 #
 # The VERSION stamp inside stays whatever VERSION says at build time (bumped
 # only on promotion to master), matching the blipc release-check which reads
@@ -90,11 +90,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Move the "dev" tag to this commit and (re)create the prerelease.
-          gh release delete dev --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release delete dev-latest --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
           files=(blipd-linux-amd64 blipc-linux-amd64 blipctl-linux-amd64 blipd-update.sh blipd-install.sh blipd-keepalived.sh blipc-update.sh blipc-install.sh blipd.service blipc.service SHA256SUMS)
           # .sig only exists once RELEASE_SIGNING_KEY is set (signing deferred).
           [ -f SHA256SUMS.sig ] && files+=(SHA256SUMS.sig)
-          gh release create dev \
+          gh release create dev-latest \
             "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \

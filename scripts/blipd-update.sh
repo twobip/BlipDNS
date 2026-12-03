@@ -19,7 +19,7 @@ case "$CHANNEL" in
     [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: invalid VERSION from GitHub: $VER" >&2; exit 1; }
     TAG="v$VER" ;;
   dev)
-    TAG="dev" ;;
+    TAG="dev-latest" ;;
   v*)
     TAG="$CHANNEL" ;;
   *)
@@ -28,7 +28,7 @@ esac
 
 # H2: validate the resolved tag so a compromised/malformed VERSION cannot
 # turn into an arbitrary release URL.
-if [[ "$TAG" != "dev" ]]; then
+if [[ "$TAG" != "dev-latest" ]]; then
   [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: invalid tag: $TAG" >&2; exit 1; }
 fi
 
@@ -39,7 +39,7 @@ mkdir -p "$WORK"
 # via `blipd --version`, falling back to the install-time stamp. Unknown
 # current version => FAIL CLOSED (refuse the update). Set ALLOW_DOWNGRADE=1
 # to bypass explicitly (documented escape hatch, e.g. for unstamped local
-# builds). The "dev" rolling tag is exempt (no ordering).
+# builds). The "dev-latest" rolling tag is exempt (no ordering).
 semver_cmp() {
   local a="${1#v}" b="${2#v}"
   a="${a%%+*}"; b="${b%%+*}"
@@ -66,7 +66,7 @@ current_version() {
   fi
   printf '%s' "$v"
 }
-if [[ "$TAG" != "dev" && "${ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+if [[ "$TAG" != "dev-latest" && "${ALLOW_DOWNGRADE:-0}" != "1" ]]; then
   CUR="$(current_version || true)"
   if [[ -z "$CUR" ]]; then
     echo "error: installed version unknown (blipd --version failed and no $WORK/.installed-version stamp) — refusing to update; re-run the installer once, or set ALLOW_DOWNGRADE=1 to bypass" >&2; exit 1
@@ -109,7 +109,7 @@ if [[ "$install_rc" -ne 0 ]]; then
   exit "$install_rc"
 fi
 # Refresh the installed-version stamp for future downgrade checks.
-if [[ "$TAG" != "dev" ]]; then
+if [[ "$TAG" != "dev-latest" ]]; then
   printf '%s\n' "${TAG#v}" > "$WORK/.installed-version" 2>/dev/null || true
 fi
 echo "phase: done"

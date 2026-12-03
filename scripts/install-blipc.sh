@@ -358,7 +358,7 @@ case "$CHANNEL" in
     REF="$TAG" ;;
   dev)
     REF="master"
-    TAG="dev" ;;
+    TAG="dev-latest" ;;
   v*)
     REF="$CHANNEL"
     TAG="$CHANNEL" ;;
@@ -520,8 +520,8 @@ fi
 
 # Finding 9: record the installed version at INSTALL time (not only on
 # self-update) so the updater's downgrade guard has a trustworthy stamp.
-# The dev rolling tag is exempt (no ordering).
-if [ "$TAG" != "dev" ]; then
+# The dev-latest rolling tag is exempt (no ordering).
+if [ "$TAG" != "dev-latest" ]; then
   mkdir -p "$STATE_DIR/update"
   printf '%s\n' "${TAG#v}" > "$STATE_DIR/update/.installed-version"
   chown -R blipc:blipc "$STATE_DIR/update"
