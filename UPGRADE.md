@@ -132,20 +132,36 @@ node until the pin is cleared.
 The rolling dev release used a tag named `dev`, which collided with the `dev`
 branch: git resolves tags before branches, so a bare `dev` meant the release
 tag (and `git checkout dev` detached at it). The workflow now publishes
-`dev-latest`; the `dev` branch is untouched.
+`dev-latest`; the `dev` branch is untouched. The old `dev` release is left in
+place (frozen at the last pre-rename build) so nodes installed earlier keep
+resolving their download URL.
 
-The old `dev` release is left in place (frozen at the last pre-rename build) so
-nodes installed earlier keep resolving their download URL. Two ways to move a
-node off it:
+A node stops using the old tag in one of two ways:
 
-- switch the instance to the `stable` channel (recommended — it follows
-  `master/VERSION` and signed `vX.Y.Z` tags), or
-- re-run `scripts/install-blipd.sh` / `install-blipc.sh` once per node; that is
-  what replaces `/usr/local/sbin/blipd-update` and `blipc-update`, which carry
-  the tag name.
+- **Switch the instance to the `stable` channel** (recommended). The updater
+  then follows `master/VERSION` and signed `vX.Y.Z` tags and never reads the
+  dev tag. Do it once the next stable release is cut: the downgrade guard
+  refuses a stable version older than the running build, and a dev build from
+  this branch stamps 0.9.0 while `master/VERSION` is still 0.8.0.
+- **Re-run the installer, asking for `dev` explicitly**:
+  `scripts/install-blipd.sh dev` / `install-blipc.sh dev`, after the next dev
+  build is published. The installer fetches the helper scripts from the
+  release it installs, so the default `stable` channel re-installs whatever
+  `master/VERSION` points at — before 0.9.0 is cut, that release still ships
+  the old `TAG="dev"` helper and the node does not move.
 
-Delete the old tag only after no node uses the old helpers:
+Check which helper a node is running before deleting anything:
+
+```
+grep -h 'TAG=' /usr/local/sbin/blipd-update /usr/local/sbin/blipc-update
+```
+
+`TAG="dev-latest"` is migrated. Keep the old `dev` tag until every node prints
+the new value; it is frozen, so the old helpers keep resolving. Then:
 
 ```
 gh release delete dev --cleanup-tag --yes --repo twobip/BlipDNS
 ```
+
+Until that delete happens the name collision still exists in any clone that
+fetches the tag.
