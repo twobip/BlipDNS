@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -441,22 +440,6 @@ func (s *Server) ServeTLS(addr, certFile, keyFile string) error {
 		IdleTimeout: 60 * time.Second,
 	}
 	return srv.ListenAndServeTLS(certFile, keyFile)
-}
-
-// ServeTLSConfig is ServeTLS with an explicit tls.Config instead of cert/key
-// files (in-memory certificates, custom roots, mTLS). The config must carry a
-// certificate (Certificates or GetCertificate); pass "" cert/key files.
-func (s *Server) ServeTLSConfig(addr string, tlsConf *tls.Config) error {
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		// No WriteTimeout: /api/v1/watch streams events indefinitely (see ServeTLS).
-		ReadTimeout: 10 * time.Second,
-		IdleTimeout: 60 * time.Second,
-		TLSConfig:   tlsConf,
-	}
-	return srv.ListenAndServeTLS("", "")
 }
 
 // handler builds the management API mux. local must only be true for the Unix

@@ -403,11 +403,6 @@ func (c *Client) SetRecords(ctx context.Context, records []RecordEntry) error {
 	return c.do(ctx, http.MethodPut, "/api/v1/records", &SetRecordsRequest{Records: records}, nil)
 }
 
-// ClearRecords removes all local DNS records from the instance.
-func (c *Client) ClearRecords(ctx context.Context) error {
-	return c.do(ctx, http.MethodDelete, "/api/v1/records", nil, nil)
-}
-
 // GetClientGroups returns the instance's client groups and their records.
 func (c *Client) GetClientGroups(ctx context.Context) ([]ClientGroup, error) {
 	var out ClientGroupsResponse
@@ -421,11 +416,6 @@ func (c *Client) GetClientGroups(ctx context.Context) ([]ClientGroup, error) {
 // them, so every client uses the fleet-wide records.
 func (c *Client) SetClientGroups(ctx context.Context, groups []ClientGroup) error {
 	return c.do(ctx, http.MethodPut, "/api/v1/clientgroups", &SetClientGroupsRequest{Groups: groups}, nil)
-}
-
-// ClearClientGroups removes all client groups from the instance.
-func (c *Client) ClearClientGroups(ctx context.Context) error {
-	return c.do(ctx, http.MethodDelete, "/api/v1/clientgroups", nil, nil)
 }
 
 // HAStatus returns the local keepalived/VRRP status.
@@ -496,7 +486,12 @@ func (c *Client) Watch(ctx context.Context, fn func(WatchEvent)) error {
 		return fmt.Errorf("control: watch -> %d: %s", resp.StatusCode, string(b))
 	}
 	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	// 8 MiB: a DNS answer is bounded by 64 KiB on the wire, and its JSON form
+	// (rr.String escaping + JSON escaping) measured ~5x, so ~330 KiB is the
+	// ceiling today. The old 1 MiB cap was a silent stream killer whenever
+	// that ceiling moved; the buffer is allocated lazily, so the larger max
+	// costs nothing until a line needs it.
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
 		line := sc.Text()
 		if len(line) < 6 || line[:5] != "data:" {

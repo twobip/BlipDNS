@@ -13,6 +13,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/twobip/BlipDNS/internal/control"
+	"github.com/twobip/BlipDNS/internal/filter"
 )
 
 // defaultRecordTTL is the TTL used when a record entry omits one (0). A
@@ -457,7 +458,7 @@ func compileGroups(groups []control.ClientGroup) ([]compiledGroup, error) {
 			}
 			// Fold first: "/dns-query/*" is the documented prefix form of
 			// "*", not a literal client ID.
-			c = foldClientID(c)
+			c = filter.FoldClientID(c)
 			if c == "*" {
 				if !exclude {
 					cg.anyClient = true
@@ -479,14 +480,6 @@ func compileGroups(groups []control.ClientGroup) ([]compiledGroup, error) {
 		out = append(out, cg)
 	}
 	return out, nil
-}
-
-// foldClientID normalizes a DoH client ID the same way filter does: the
-// documented "/dns-query/<id>" prefix is accepted and matching is
-// case-insensitive.
-func foldClientID(id string) string {
-	id = strings.TrimPrefix(strings.TrimSpace(id), "/dns-query/")
-	return strings.ToLower(id)
 }
 
 // matchOnes returns the longest prefix length among the group's networks that
@@ -540,7 +533,7 @@ func (rs *RecordStore) groupFor(ip net.IP, clientID string, doh bool) *compiledG
 	if len(rs.groups) == 0 || ip == nil {
 		return nil
 	}
-	folded := foldClientID(clientID)
+	folded := filter.FoldClientID(clientID)
 	best := -1
 	var idPick, anyPick, clientPick *compiledGroup
 	// One pass: matchOnes is the only allocation-free CIDR scan, so compute

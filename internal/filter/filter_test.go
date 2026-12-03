@@ -166,12 +166,14 @@ func TestKnowsClientID(t *testing.T) {
 	if err := s.SetPolicy(&Policy{ID: "kids", Networks: []string{"10.0.0.0/8"}, Clients: []string{"kids-tablet"}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"laptop", "kids-tablet"} {
+	// The optional "/dns-query/" prefix folds to the same ID, so config and
+	// runtime spellings cannot disagree (see FoldClientID).
+	for _, id := range []string{"laptop", "kids-tablet", "/dns-query/laptop"} {
 		if !s.KnowsClientID(id) {
 			t.Errorf("KnowsClientID(%q) = false, want true", id)
 		}
 	}
-	for _, id := range []string{"", "testmac", "/dns-query/laptop"} {
+	for _, id := range []string{"", "testmac"} {
 		if s.KnowsClientID(id) {
 			t.Errorf("KnowsClientID(%q) = true, want false", id)
 		}

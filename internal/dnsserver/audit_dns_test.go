@@ -91,7 +91,7 @@ func TestTCPResponseCap(t *testing.T) {
 	}
 	// No OPT over TCP: served whole, never truncated.
 	srv := newBigServer(t)
-	resp, _ := srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, false, query(false, 0))
+	resp, _ := srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, false, query(false, 0), nil)
 	if resp.Truncated {
 		t.Errorf("TCP no-OPT TC=1 want 0 (TCP honors large answers)")
 	}
@@ -101,7 +101,7 @@ func TestTCPResponseCap(t *testing.T) {
 	// OPT sizes over TCP are ignored: the full answer is served.
 	for _, bufsize := range []uint16{512, 4096} {
 		srv = newBigServer(t)
-		resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, false, query(true, bufsize))
+		resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, false, query(true, bufsize), nil)
 		if resp.Truncated {
 			t.Errorf("TCP OPT-%d TC=1 want 0", bufsize)
 		}
@@ -111,13 +111,13 @@ func TestTCPResponseCap(t *testing.T) {
 	}
 	// UDP still caps at 1232 even with a large OPT.
 	srv = newBigServer(t)
-	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 4096))
+	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 4096), nil)
 	if resp.Len() > 1232 {
 		t.Errorf("UDP OPT-4096 len=%d want <=1232", resp.Len())
 	}
 	// UDP honors a small advertised buffer (audit #10): OPT 512 truncates.
 	srv = newBigServer(t)
-	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 512))
+	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 512), nil)
 	if resp.Len() > 512 {
 		t.Errorf("UDP OPT-512 len=%d want <=512", resp.Len())
 	}
@@ -317,10 +317,10 @@ func TestShedDropsUDP(t *testing.T) {
 	ip := net.ParseIP("10.0.0.1")
 	q := new(dns.Msg)
 	q.SetQuestion("allowed.test.", dns.TypeA)
-	if _, drop := srv.serveInner(context.Background(), ip, "", control.ProtoDNS, true, q); drop {
+	if _, drop := srv.serveInner(context.Background(), ip, "", control.ProtoDNS, true, q, nil); drop {
 		t.Fatalf("first query dropped, want served (burns the single token)")
 	}
-	resp, drop := srv.serveInner(context.Background(), ip, "", control.ProtoDNS, true, q)
+	resp, drop := srv.serveInner(context.Background(), ip, "", control.ProtoDNS, true, q, nil)
 	if !drop {
 		t.Errorf("over-limit serveInner drop=false want true")
 	}
@@ -344,7 +344,7 @@ func TestShedDropsUDP(t *testing.T) {
 	if err := srvACL.SetAllowedNetworks([]string{"10.0.0.0/8"}); err != nil {
 		t.Fatal(err)
 	}
-	respACL, dropACL := srvACL.serveInner(context.Background(), net.ParseIP("192.0.2.1"), "", control.ProtoDNS, true, q)
+	respACL, dropACL := srvACL.serveInner(context.Background(), net.ParseIP("192.0.2.1"), "", control.ProtoDNS, true, q, nil)
 	if !dropACL {
 		t.Errorf("ACL-denied serveInner drop=false want true")
 	}
@@ -363,7 +363,7 @@ func TestShedDropsUDP(t *testing.T) {
 	}
 	// Nil source is always shed, even without a limiter.
 	srv2, _ := newTestServer(t)
-	if _, drop := srv2.serveInner(context.Background(), nil, "", control.ProtoDNS, true, q); !drop {
+	if _, drop := srv2.serveInner(context.Background(), nil, "", control.ProtoDNS, true, q, nil); !drop {
 		t.Errorf("nil-source serveInner drop=false want true")
 	}
 }
@@ -381,7 +381,7 @@ func (s *tcpStubWriter) LocalAddr() net.Addr {
 // reflect); this also locks in the old Question[0] panic fix.
 func TestZeroQuestionFormerr(t *testing.T) {
 	srv, up := newTestServer(t)
-	resp, drop := srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, new(dns.Msg))
+	resp, drop := srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, new(dns.Msg), nil)
 	if resp.Rcode != dns.RcodeFormatError {
 		t.Errorf("QDCOUNT=0 rcode=%d want FORMERR", resp.Rcode)
 	}

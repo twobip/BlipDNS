@@ -970,15 +970,6 @@ const trunc = (s, n) => { const str = String(s); return str.length > n ? str.sli
 // may show, so long TXT/AAAA/etc. values don't blow out the row width.
 const RESOLVED_MAX = 75;
 
-function ipsHtml(ips) {
-  const list = ips || [];
-  if (!list.length) return `<span class="q-ips-empty">—</span>`;
-  const shown = list.slice(0, 2);
-  const extra = list.length - shown.length;
-  return shown.map((ip) => `<span class="q-chip" data-copy="${esc(ip)}" title="Copy ${esc(ip)}">${esc(ip)}</span>`).join("") +
-    (extra > 0 ? `<span class="q-chip-more" title="${esc(list.join(", "))}">+${extra}</span>` : "");
-}
-
 // resolvedHtml renders the "Resolved IP" cell. Prefers the full answers list
 // (so TXT/CNAME/MX/SRV etc. are visible, not just A/AAAA), but falls back to
 // the legacy ips field for older persisted rows. TTL (seconds) is shown when

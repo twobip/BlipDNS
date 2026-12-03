@@ -156,7 +156,7 @@ func TestAPIKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if srv.auth.validAPIKey(short) {
+	if _, ok := srv.auth.apiKeyScope(short); ok {
 		t.Fatal("expired key still valid")
 	}
 	srv.auth.Sweep()

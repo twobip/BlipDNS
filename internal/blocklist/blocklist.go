@@ -500,14 +500,6 @@ func allowMatchLocked(exact, wild map[string]struct{}, h string) bool {
 	return false
 }
 
-// LoadFromURL fetches the given URL, parses it as an AdBlock Plus or hosts
-// format list, and replaces the current blocklist with the parsed domains.
-// ctx is used for cancellation and timeout. Kept for single-URL callers.
-func (b *Blocklist) LoadFromURL(ctx context.Context, rawURL string) error {
-	_, err := b.LoadFromURLs(ctx, []string{rawURL}, nil)
-	return err
-}
-
 // LoadFromURLs fetches and parses each source (AdBlock Plus or hosts format),
 // merges the results, and replaces the current blocklist. Progress is reported
 // via opts.Progress after each source completes. Sources are fetched

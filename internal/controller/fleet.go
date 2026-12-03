@@ -130,7 +130,6 @@ type Fleet struct {
 	allowGen          atomic.Uint64 // bumps on manual allow edits; gates syncAllowed
 	allowSyncedGen    atomic.Uint64 // last allowGen mirrored into blocklist
 	now               func() time.Time
-	logfn             func(Event)
 	queryLog          *QueryLogStore       // persistent query log
 	blocklistDB       *BlocklistStore      // persisted copy of the merged blocklist
 	blocklist         *blocklist.Blocklist // global DNS blocklist
@@ -746,8 +745,6 @@ func NewFleet(configPath string) *Fleet {
 		release:           newReleaseCheck(),
 	}
 }
-
-func (f *Fleet) OnEvent(fn func(Event)) { f.logfn = fn }
 
 // validateInstanceURL rejects non-HTTP(S) URLs, URLs with userinfo, and URLs
 // with an empty host, so a malicious or mistyped instance entry cannot turn

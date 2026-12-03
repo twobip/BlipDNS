@@ -678,6 +678,17 @@ func TestQueryLogStoreUpstreamErrors(t *testing.T) {
 			t.Fatalf("RecordUpstreamError: %v", err)
 		}
 	}
+	// Repeats coalesce into one row with a count, so an outage cannot write
+	// one row per failed query.
+	var rows, total int
+	if err := store.db.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(count), 0) FROM upstream_errors WHERE instance = 'a' AND domain = 'example.com'`,
+	).Scan(&rows, &total); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rows != 1 || total != 2 {
+		t.Fatalf("coalesced rows=%d count=%d, want 1 row with count 2", rows, total)
+	}
 
 	stats, err := store.UpstreamErrorStats(ctx, "", now.Add(-24*time.Hour), 100)
 	if err != nil {

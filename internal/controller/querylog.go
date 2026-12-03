@@ -27,6 +27,18 @@ type QueryLogStore struct {
 	wg        sync.WaitGroup
 	dropped   atomic.Uint64 // entries dropped because the buffer was full
 	retention atomic.Int64  // how long query_log entries are kept (time.Duration)
+	// writeWarnAt/writeWarnCount rate-cap the write-failure log: a full disk
+	// fails every batch, and one line a minute is a signal while one per batch
+	// is a flood.
+	writeWarnAt    time.Time
+	writeWarnCount int
+	writeWarnMu    sync.Mutex
+	// errIDs coalesces repeated upstream failures into one row: a dead
+	// upstream at a few hundred QPS would otherwise insert a row per failed
+	// query and make the errors page scan millions of them. Capped so a flood
+	// of distinct domains cannot grow this map without bound.
+	errMu  sync.Mutex
+	errIDs map[upstreamErrKey]int64
 }
 
 // batch limits for the async writer: flushes when a batch fills or the
@@ -39,6 +51,10 @@ const (
 	// stall the batch writer. Entries exceeding it are truncated from the
 	// tail before enqueue/insert.
 	maxAnswersJSON = 16 * 1024
+	// maxTrackedUpstreamErrors bounds the in-memory coalescing table (one
+	// entry per distinct instance+domain+message). Past it, new keys fall
+	// back to one row per event rather than growing the map.
+	maxTrackedUpstreamErrors = 4096
 )
 
 // defaultQueryLogRetention is how long query log entries are kept unless the
@@ -411,9 +427,11 @@ func NewQueryLogStore(dbPath string) (*QueryLogStore, error) {
 	CREATE TABLE IF NOT EXISTS upstream_errors (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		timestamp DATETIME NOT NULL,
+		last_seen DATETIME,
 		instance TEXT NOT NULL,
 		domain TEXT NOT NULL,
-		message TEXT NOT NULL
+		message TEXT NOT NULL,
+		count INTEGER NOT NULL DEFAULT 1
 	);
 	CREATE INDEX IF NOT EXISTS idx_upstream_errors_timestamp ON upstream_errors(timestamp);
 	`
@@ -443,6 +461,8 @@ func NewQueryLogStore(dbPath string) (*QueryLogStore, error) {
 		"ALTER TABLE query_log ADD COLUMN proto TEXT",
 		"ALTER TABLE query_log ADD COLUMN dnssec INTEGER",
 		"ALTER TABLE stats_samples ADD COLUMN duration_us INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE upstream_errors ADD COLUMN last_seen DATETIME",
+		"ALTER TABLE upstream_errors ADD COLUMN count INTEGER NOT NULL DEFAULT 1",
 	} {
 		_, _ = db.Exec(col)
 	}
@@ -700,26 +720,68 @@ func (s *QueryLogStore) ClientNames(ctx context.Context) (map[string]string, err
 	return out, rows.Err()
 }
 
-// RecordUpstreamError inserts a single upstream failure. Errors are low
-// frequency so a direct insert is fine; they are grouped at query time.
+// upstreamErrKey identifies one coalesced failure row.
+type upstreamErrKey struct {
+	instance, domain, message string
+}
+
+// RecordUpstreamError stores an upstream failure, coalescing repeats of the
+// same instance+domain+message into one row with a count. One row per failed
+// query made the errors page scan millions of identical rows during an
+// outage; the page wants how often, not every occurrence.
 func (s *QueryLogStore) RecordUpstreamError(ctx context.Context, e UpstreamError) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO upstream_errors (timestamp, instance, domain, message) VALUES (?, ?, ?, ?)`,
-		e.Timestamp, e.Instance, e.Domain, e.Message)
-	return err
+	k := upstreamErrKey{e.Instance, e.Domain, e.Message}
+	s.errMu.Lock()
+	id, tracked := s.errIDs[k]
+	s.errMu.Unlock()
+	if tracked {
+		res, err := s.db.ExecContext(ctx,
+			`UPDATE upstream_errors SET count = count + 1, last_seen = MAX(COALESCE(last_seen, timestamp), ?) WHERE id = ?`,
+			e.Timestamp, id)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				return nil
+			}
+			// Pruned by retention: forget the id and insert a fresh row.
+			s.errMu.Lock()
+			delete(s.errIDs, k)
+			s.errMu.Unlock()
+		} else {
+			return err
+		}
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO upstream_errors (timestamp, last_seen, instance, domain, message, count) VALUES (?, ?, ?, ?, ?, 1)`,
+		e.Timestamp, e.Timestamp, e.Instance, e.Domain, e.Message)
+	if err != nil {
+		return err
+	}
+	newID, err := res.LastInsertId()
+	if err != nil {
+		return nil // the row is stored; coalescing is best effort
+	}
+	s.errMu.Lock()
+	if s.errIDs == nil {
+		s.errIDs = make(map[upstreamErrKey]int64)
+	}
+	if len(s.errIDs) < maxTrackedUpstreamErrors {
+		s.errIDs[k] = newID
+	}
+	s.errMu.Unlock()
+	return nil
 }
 
 // UpstreamErrorStats returns upstream failures within the range, grouped by
 // message/domain/instance so the dashboard can show how many times each error
 // happened and when. Most frequent (then most recent) first.
 func (s *QueryLogStore) UpstreamErrorStats(ctx context.Context, instance string, since time.Time, limit int) ([]UpstreamErrorStat, error) {
-	query := `SELECT message, domain, instance, COUNT(*), MIN(timestamp), MAX(timestamp) FROM upstream_errors WHERE timestamp >= ?`
+	query := `SELECT message, domain, instance, SUM(count), MIN(timestamp), MAX(COALESCE(last_seen, timestamp)) FROM upstream_errors WHERE COALESCE(last_seen, timestamp) >= ?`
 	args := []interface{}{since}
 	if instance != "" {
 		query += " AND instance = ?"
 		args = append(args, instance)
 	}
-	query += " GROUP BY message, domain, instance ORDER BY COUNT(*) DESC, MAX(timestamp) DESC LIMIT ?"
+	query += " GROUP BY message, domain, instance ORDER BY SUM(count) DESC, MAX(COALESCE(last_seen, timestamp)) DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -749,7 +811,7 @@ func (s *QueryLogStore) UpstreamErrorStats(ctx context.Context, instance string,
 // window. It backs the dashboard stat so the count matches what the Upstream
 // Errors page shows (and both drop to zero when errors are cleared).
 func (s *QueryLogStore) UpstreamErrorCount(ctx context.Context, instance string, since time.Time) (int, error) {
-	query := `SELECT COUNT(*) FROM upstream_errors WHERE timestamp >= ?`
+	query := `SELECT COALESCE(SUM(count), 0) FROM upstream_errors WHERE COALESCE(last_seen, timestamp) >= ?`
 	args := []interface{}{since}
 	if instance != "" {
 		query += " AND instance = ?"
@@ -765,6 +827,17 @@ func (s *QueryLogStore) UpstreamErrorCount(ctx context.Context, instance string,
 // ClearUpstreamErrors removes stored upstream failures. An empty instance
 // clears the whole table; otherwise only that instance's errors are dropped.
 func (s *QueryLogStore) ClearUpstreamErrors(ctx context.Context, instance string) error {
+	s.errMu.Lock()
+	if instance == "" {
+		s.errIDs = nil
+	} else {
+		for k := range s.errIDs {
+			if k.instance == instance {
+				delete(s.errIDs, k)
+			}
+		}
+	}
+	s.errMu.Unlock()
 	if instance == "" {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM upstream_errors`)
 		return err
@@ -982,15 +1055,33 @@ func (s *QueryLogStore) batchWriter() {
 	}
 }
 
+// warnWrite logs a query-log write failure at most once a minute and counts
+// the suppressed ones, so a full disk or a stuck lock is visible instead of
+// silently emptying the history.
+func (s *QueryLogStore) warnWrite(err error) {
+	s.writeWarnMu.Lock()
+	suppressed := s.writeWarnCount
+	if time.Since(s.writeWarnAt) < time.Minute {
+		s.writeWarnCount++
+		s.writeWarnMu.Unlock()
+		return
+	}
+	s.writeWarnAt, s.writeWarnCount = time.Now(), 0
+	s.writeWarnMu.Unlock()
+	log.Printf("blipc: query log write failed (%d suppressed in the last minute): %v", suppressed, err)
+}
+
 // insertBatch writes entries in a single transaction.
 func (s *QueryLogStore) insertBatch(ctx context.Context, entries []QueryLogEntry) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		s.warnWrite(err)
 		return
 	}
 	stmt, err := tx.Prepare(`INSERT INTO query_log (timestamp, instance, client, domain, action, upstream, q_type, blocklist, ips, answers, duration_us, cached, proto, dnssec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
+		s.warnWrite(err)
 		return
 	}
 	defer stmt.Close()
@@ -998,10 +1089,13 @@ func (s *QueryLogStore) insertBatch(ctx context.Context, entries []QueryLogEntry
 		ips, ans, cached, dnssec := e.row()
 		if _, err := stmt.Exec(e.Timestamp, e.Instance, e.Client, e.Domain, e.Action, e.Upstream, e.QType, e.BlockList, ips, ans, e.DurationUs, cached, e.Proto, dnssec); err != nil {
 			_ = tx.Rollback()
+			s.warnWrite(err)
 			return
 		}
 	}
-	_ = tx.Commit()
+	if err := tx.Commit(); err != nil {
+		s.warnWrite(err)
+	}
 }
 
 // Close flushes any buffered entries and closes the database.

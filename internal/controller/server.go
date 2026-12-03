@@ -34,12 +34,9 @@ type Server struct {
 	ui         fs.FS // embedded web assets (index.html etc.)
 	configPath string
 	setupToken string
-	// setupTokenFile is the 0600 box-local file the token was read from; it
-	// is removed after a successful setup so the secret does not linger.
-	setupTokenFile string
-	setupMu        sync.Mutex
-	sweepOnce      sync.Once
-	selfUpdate     *SelfUpdater
+	setupMu    sync.Mutex
+	sweepOnce  sync.Once
+	selfUpdate *SelfUpdater
 	// trustedProxies gates X-Forwarded-For/Proto/Host for reverse-proxy
 	// deployments. Nil/empty = forwarded headers are never trusted.
 	trustedProxies *ProxyTrust
@@ -134,25 +131,19 @@ func evictOldestProbeLocked(m map[string][]time.Time) {
 	}
 }
 
-// NewServer builds the controller HTTP server. ui may be nil (API-only).
-// username/password configure the login gate; empty password => closed auth.
-// It is intended for tests and API-only callers; first-run setup is disabled.
+// NewServer builds the controller HTTP server with no config path or setup
+// token. ui may be nil (API-only); username/password configure the login gate;
+// empty password => closed auth. Tests use it as the plain constructor.
 func NewServer(username, password string, fleet *Fleet, ui fs.FS) *Server {
 	return NewServerWithConfig(username, password, fleet, ui, "", "")
 }
 
-// NewServerWithConfig is NewServer plus the config path and one-time setup
-// token used by first-run setup.
+// NewServerWithConfig builds the controller HTTP server. ui may be nil
+// (API-only). username/password configure the login gate; empty password =>
+// closed auth. configPath is where a completed first-run setup is persisted;
+// setupToken, when non-empty, is required by that setup endpoint.
 func NewServerWithConfig(username, password string, fleet *Fleet, ui fs.FS, configPath, setupToken string) *Server {
 	return &Server{auth: NewAuth(username, password), fleet: fleet, ui: ui, configPath: configPath, setupToken: setupToken, selfUpdate: NewSelfUpdater()}
-}
-
-// SetSetupTokenFile records the 0600 file the first-run setup token was read
-// from, so handleSetup can remove it once the administrator account exists.
-func (s *Server) SetSetupTokenFile(path string) {
-	s.setupMu.Lock()
-	s.setupTokenFile = path
-	s.setupMu.Unlock()
 }
 
 // SetTrustedProxies configures which immediate peers may supply
@@ -652,7 +643,6 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	// setup (the operator starts it manually via systemd); embedders that
 	// pass a token get the additional check.
 	wantToken := s.setupToken
-	tokenFile := s.setupTokenFile
 	if wantToken != "" && !constantTimeEq(req.Token, wantToken) {
 		http.Error(w, "invalid setup token", http.StatusForbidden)
 		return
@@ -693,11 +683,6 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auth.MintCookieSecure(w, r, id, s.isSecure(r))
-	if tokenFile != "" {
-		// The account is live; a stale token file is no longer useful. Ignore
-		// removal errors: setup already succeeded and the endpoint is inert.
-		_ = os.Remove(tokenFile)
-	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
 

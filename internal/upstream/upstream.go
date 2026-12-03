@@ -159,7 +159,7 @@ func (r *UDPResolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 		_ = c.Close()
 		return nil, errUpstream(r.addr, err)
 	}
-	if err := verifyClassicResponse(q, resp); err != nil {
+	if err := verifyResponse("upstream", q, resp); err != nil {
 		_ = c.Close()
 		return nil, errUpstream(r.addr, err)
 	}
@@ -174,7 +174,7 @@ func (r *UDPResolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 	if err != nil {
 		return nil, errUpstream(r.addr, err)
 	}
-	if err := verifyClassicResponse(q, resp2); err != nil {
+	if err := verifyResponse("upstream", q, resp2); err != nil {
 		return nil, errUpstream(r.addr, err)
 	}
 	return filterAD(resp2, r.trustAD), nil
@@ -288,7 +288,7 @@ func (r *TLSResolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 		}
 		var resp *dns.Msg
 		if resp, _, err = r.tls.ExchangeWithConnContext(ctx, q, c); err == nil {
-			if verr := verifyClassicResponse(q, resp); verr != nil {
+			if verr := verifyResponse("upstream", q, resp); verr != nil {
 				_ = c.Close()
 				return nil, errUpstream(r.addr, verr)
 			}
@@ -305,25 +305,25 @@ func (r *TLSResolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 	return nil, errUpstream(r.addr, err)
 }
 
-// verifyClassicResponse checks that a classic-DNS (UDP/TCP/DoT) response
-// answers q: matching ID, QR set, and a first-question echo (owner + type)
-// identical to the query. Mirrors verifyDoHResponse; mismatches fail closed
-// (cache poison / pooled-connection mixup) instead of being served.
-func verifyClassicResponse(q, resp *dns.Msg) error {
+// verifyResponse checks that resp answers q: matching ID, QR set, and a
+// first-question echo (owner + type) identical to the query. Class is
+// intentionally not compared (upstreams may normalize IN). what labels the
+// error for the transport that received it.
+func verifyResponse(what string, q, resp *dns.Msg) error {
 	if q == nil || resp == nil {
-		return fmt.Errorf("upstream: nil query or response")
+		return fmt.Errorf("%s: nil query or response", what)
 	}
 	if resp.Id != q.Id {
-		return fmt.Errorf("upstream: response ID mismatch (got %d, want %d)", resp.Id, q.Id)
+		return fmt.Errorf("%s: response ID mismatch (got %d, want %d)", what, resp.Id, q.Id)
 	}
 	if !resp.Response {
-		return fmt.Errorf("upstream: response missing QR bit")
+		return fmt.Errorf("%s: response missing QR bit", what)
 	}
 	if len(q.Question) == 0 || len(resp.Question) == 0 {
-		return fmt.Errorf("upstream: response question missing")
+		return fmt.Errorf("%s: response question missing", what)
 	}
 	if !strings.EqualFold(q.Question[0].Name, resp.Question[0].Name) || q.Question[0].Qtype != resp.Question[0].Qtype {
-		return fmt.Errorf("upstream: question echo mismatch (got %s %d, want %s %d)", resp.Question[0].Name, resp.Question[0].Qtype, q.Question[0].Name, q.Question[0].Qtype)
+		return fmt.Errorf("%s: question echo mismatch (got %s %d, want %s %d)", what, resp.Question[0].Name, resp.Question[0].Qtype, q.Question[0].Name, q.Question[0].Qtype)
 	}
 	return nil
 }
@@ -423,16 +423,6 @@ func pinnedIPs(ctx context.Context, addr string) (host, port string, ips []net.I
 	return host, port, ips, nil
 }
 
-// dialPinnedUDP dials a UDP upstream by pinned IP (resolve, per-IP blocked
-// check, dial that IP) to eliminate the guard-to-dial TOCTOU.
-func dialPinnedUDP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
-	_, port, ips, err := pinnedIPs(ctx, addr)
-	if err != nil {
-		return nil, err
-	}
-	return dialPinnedUDPWithIPs(ctx, port, ips, timeout)
-}
-
 // dialPinnedUDPWithIPs dials UDP against an already-resolved IP set (single
 // resolution per query — the caller resolved once via pinnedIPs).
 func dialPinnedUDPWithIPs(ctx context.Context, port string, ips []net.IP, timeout time.Duration) (net.Conn, error) {
@@ -491,16 +481,6 @@ func dialPinnedTLS(ctx context.Context, addr string, timeout time.Duration, base
 		lastErr = fmt.Errorf("no dialable addresses for %q", addr)
 	}
 	return nil, lastErr
-}
-
-// exchangePinnedTCP performs a classic-DNS TCP exchange against a pinned IP
-// (for UDP truncation fallback) instead of re-resolving the hostname.
-func exchangePinnedTCP(ctx context.Context, client *dns.Client, q *dns.Msg, addr string) (*dns.Msg, error) {
-	_, port, ips, err := pinnedIPs(ctx, addr)
-	if err != nil {
-		return nil, err
-	}
-	return exchangePinnedTCPWithIPs(ctx, client, q, port, ips)
 }
 
 // exchangePinnedTCPWithIPs runs the TCP fallback against an already-resolved
@@ -642,6 +622,12 @@ func (r *DoHResolver) CloseIdleConnections() {
 	}
 }
 
+// bootstrapDial is the dial used by the DoH bootstrap race. A variable so a
+// test can assert that the losing dials' sockets are closed.
+var bootstrapDial = func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+	return d.DialContext(ctx, network, addr)
+}
+
 // bootstrapDialContext returns a DialContext that resolves the address
 // hostname through the bootstrap resolver and dials the first reachable
 // address, keeping the port. TLS is handled by the transport after this dial,
@@ -680,14 +666,26 @@ func bootstrapDialContext(bootstrap Resolver, timeout time.Duration) func(ctx co
 			}
 			warnLocalUpstream(ip)
 			go func(ip net.IP) {
-				c, derr := d.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				c, derr := bootstrapDial(dialCtx, d, network, net.JoinHostPort(ip.String(), port))
 				ch <- dialRes{c: c, err: derr}
 			}(ip)
 		}
 		var lastErr error
+		consumed := 0
 		for range ips {
 			r := <-ch
+			consumed++
 			if r.err == nil {
+				// The losing dials may also have connected: drain and close their
+				// sockets instead of leaving them to the finalizer, or a flapping
+				// upstream leaks one fd per extra address until the next GC.
+				go func(remaining int) {
+					for i := 0; i < remaining; i++ {
+						if r := <-ch; r.c != nil {
+							_ = r.c.Close()
+						}
+					}
+				}(len(ips) - consumed)
 				return r.c, nil
 			}
 			lastErr = r.err
@@ -937,29 +935,10 @@ func (r *DoHResolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 	// echo that does not match the query's first question means the payload
 	// is not for us (misdirected, pooled-connection mixup, or tampered) —
 	// fail the query rather than cache poison.
-	if err := verifyDoHResponse(q, out); err != nil {
+	if err := verifyResponse("doh", q, out); err != nil {
 		return nil, errUpstream(r.endpoint, err)
 	}
 	return filterAD(out, r.trustAD), nil
-}
-
-// verifyDoHResponse checks that resp answers q: matching ID, QR set, and a
-// first-question echo (owner + type) identical to the query. Class is
-// intentionally not compared (upstreams may normalize IN).
-func verifyDoHResponse(q, resp *dns.Msg) error {
-	if resp.Id != q.Id {
-		return fmt.Errorf("doh: response ID mismatch (got %d, want %d)", resp.Id, q.Id)
-	}
-	if !resp.Response {
-		return fmt.Errorf("doh: response missing QR bit")
-	}
-	if len(q.Question) == 0 || len(resp.Question) == 0 {
-		return fmt.Errorf("doh: response question missing")
-	}
-	if !strings.EqualFold(q.Question[0].Name, resp.Question[0].Name) || q.Question[0].Qtype != resp.Question[0].Qtype {
-		return fmt.Errorf("doh: question echo mismatch (got %s %d, want %s %d)", resp.Question[0].Name, resp.Question[0].Qtype, q.Question[0].Name, q.Question[0].Qtype)
-	}
-	return nil
 }
 
 // MultiResolver tries each resolver in priority order until one succeeds and

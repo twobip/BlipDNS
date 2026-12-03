@@ -249,14 +249,8 @@ func (a *Auth) Destroy(r *http.Request) {
 	}
 }
 
-// ClearCookie writes an expired cookie so the browser forgets the session.
-func (a *Auth) ClearCookie(w http.ResponseWriter, r *http.Request) {
-	a.ClearCookieSecure(w, r, r.TLS != nil)
-}
-
-// ClearCookieSecure is ClearCookie with an explicit Secure flag so callers
-// behind a TLS-terminating reverse proxy can mark the cookie Secure when
-// X-Forwarded-Proto=https came from a trusted proxy.
+// ClearCookieSecure expires the session cookie with an explicit Secure flag
+// (true when the client-facing scheme is https, e.g. behind a TLS proxy).
 func (a *Auth) ClearCookieSecure(w http.ResponseWriter, _ *http.Request, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
@@ -270,13 +264,8 @@ func (a *Auth) ClearCookieSecure(w http.ResponseWriter, _ *http.Request, secure 
 	})
 }
 
-// MintCookie writes a fresh session cookie for the given session id.
-func (a *Auth) MintCookie(w http.ResponseWriter, r *http.Request, id string) {
-	a.MintCookieSecure(w, r, id, r.TLS != nil)
-}
-
-// MintCookieSecure is MintCookie with an explicit Secure flag for
-// reverse-proxy deployments (Secure when the client-facing proto is https).
+// MintCookieSecure writes a fresh session cookie with an explicit Secure flag
+// for reverse-proxy deployments (Secure when the client-facing proto is https).
 func (a *Auth) MintCookieSecure(w http.ResponseWriter, _ *http.Request, id string, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
@@ -382,15 +371,9 @@ func (a *Auth) RevokeAPIKey(id string) bool {
 	return true
 }
 
-// validAPIKey reports whether secret is a live key.
-// ponytail: O(n) scan, per-key map when keys number in the hundreds.
-func (a *Auth) validAPIKey(secret string) bool {
-	_, ok := a.apiKeyScope(secret)
-	return ok
-}
-
-// apiKeyScope reports the scope of a live key ("read" or "admin"). Expired or
-// unknown secrets return ok=false.
+// apiKeyScope reports the scope of a live key ("read" or "admin"). Expired
+// or unknown secrets return ok=false. ponytail: O(n) scan, per-key map when
+// keys number in the hundreds.
 func (a *Auth) apiKeyScope(secret string) (scope string, ok bool) {
 	if secret == "" {
 		return "", false

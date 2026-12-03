@@ -167,10 +167,6 @@ func isBroadAllowEntry(d string) bool {
 	return false
 }
 
-// IsBroadAllowEntry reports whether an allowlist entry is dangerously broad.
-// Exported for tests and management tooling; matching semantics are unchanged.
-func IsBroadAllowEntry(d string) bool { return isBroadAllowEntry(d) }
-
 func warnBroadAllow(policyID string, allow []string) {
 	for _, a := range allow {
 		if isBroadAllowEntry(a) {
@@ -399,12 +395,12 @@ func (s *Store) rebuildLocked() {
 			// Accept the documented "/dns-query/<id>" form as well as the bare
 			// id: clientIDFromPath yields the bare path segment, so a policy
 			// written with the prefix would otherwise never match.
-			// Client IDs match case-insensitively (see foldClientID): a case
+			// Client IDs match case-insensitively (see FoldClientID): a case
 			// difference must not silently drop a device into the default,
 			// more permissive policy.
 			c = strings.TrimPrefix(strings.TrimSpace(c), "/dns-query/")
 			if c != "" {
-				byClient[foldClientID(c)] = cp
+				byClient[FoldClientID(c)] = cp
 			}
 		}
 	}
@@ -455,12 +451,13 @@ func (s *Store) All() (def *Policy, list []*Policy) {
 	return
 }
 
-// foldClientID normalizes a DoH client ID for policy matching. IDs are
-// matched case-insensitively: the ID travels in a URL path segment and in
-// operator-written config, so "Phone" and "phone" must select the same
-// policy rather than dropping the device into the default policy.
-func foldClientID(id string) string {
-	return strings.ToLower(id)
+// FoldClientID normalizes a DoH client ID for matching: trim, drop an
+// optional "/dns-query/" prefix, lowercase. IDs travel in a URL path segment
+// and in operator-written config, so "Phone", " phone " and
+// "/dns-query/Phone" must select the same policy. Shared by policy, group and
+// private-record matching so the accepted form cannot drift between them.
+func FoldClientID(id string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(id), "/dns-query/"))
 }
 
 // lookup returns the most specific (longest-prefix) policy for ip, else the
@@ -495,7 +492,7 @@ func (s *Store) lookupLocked(ip net.IP, clientID string) *compiledPolicy {
 		}
 	}
 	if clientID != "" {
-		if p, ok := s.byClient[foldClientID(clientID)]; ok {
+		if p, ok := s.byClient[FoldClientID(clientID)]; ok {
 			// The ID only breaks ties: it selects its policy when the
 			// source IP falls inside that policy's networks at the same
 			// specificity as the longest match. A policy with no
@@ -539,7 +536,7 @@ func (s *Store) KnowsClientID(clientID string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.byClient[foldClientID(clientID)]
+	_, ok := s.byClient[FoldClientID(clientID)]
 	return ok
 }
 
@@ -555,7 +552,7 @@ func (s *Store) ClientIDSelected(ip net.IP, clientID string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p, ok := s.byClient[foldClientID(clientID)]
+	p, ok := s.byClient[FoldClientID(clientID)]
 	if !ok || len(p.nets) == 0 {
 		return false
 	}
@@ -595,19 +592,6 @@ func (s *Store) Check(clientIP net.IP, clientID, normalizedName string) (allowed
 		return false, true, p.action(), p.Upstream, p.Log, "policy:" + id
 	}
 	return false, false, p.action(), p.Upstream, p.Log, ""
-}
-
-// ClassifyNormalized is Classify for an already-normalized name (see
-// NormalizeName): it skips the per-call ToLower allocation.
-func (s *Store) ClassifyNormalized(clientIP net.IP, clientID, normalizedName string) (blocked bool, action BlockAction, upstream string, log bool) {
-	_, blocked, action, upstream, log, _ = s.Check(clientIP, clientID, normalizedName)
-	return blocked, action, upstream, log
-}
-
-// AllowedNormalized is Allowed for an already-normalized name.
-func (s *Store) AllowedNormalized(clientIP net.IP, clientID, normalizedName string) bool {
-	allowed, _, _, _, _, _ := s.Check(clientIP, clientID, normalizedName)
-	return allowed
 }
 
 // Classify reports whether name from clientIP (or DoH clientID) should be

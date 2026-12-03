@@ -129,13 +129,7 @@ func New(ttlCap time.Duration, maxEntries int) *Cache {
 	if maxEntries > maxAllowedCacheEntries {
 		maxEntries = maxAllowedCacheEntries
 	}
-	hint := maxEntries
-	if hint < 0 {
-		hint = 0
-	}
-	if hint > 1024 {
-		hint = 1024
-	}
+	hint := min(maxEntries, 1024)
 	c := &Cache{
 		items:      make(map[Key]*entry, hint),
 		lru:        list.New(),
@@ -299,7 +293,15 @@ func bit(b bool) byte {
 	return '0'
 }
 
-func minTTL(m *dns.Msg) time.Duration {
+// MinTTL returns the smallest TTL carried by m's answer or authority section,
+// with the RFC 2308 negative-cache rule (min of SOA TTL and SOA minimum)
+// applied. Zero means "do not cache": no records, or a TTL of 0. Shared with
+// the DoH Cache-Control path so the HTTP freshness and the cache expiry are
+// one rule.
+func MinTTL(m *dns.Msg) time.Duration {
+	if m == nil {
+		return 0
+	}
 	min := uint32(0)
 	seen := false
 	for _, rr := range m.Answer {
@@ -458,9 +460,9 @@ func (c *Cache) Set(k Key, m *dns.Msg) {
 		return
 	}
 	now := c.now()
-	ttl := minTTL(m)
+	ttl := MinTTL(m)
 	if ttl <= 0 {
-		// No-cache signal from minTTL: bare negatives without SOA and
+		// No-cache signal from MinTTL: bare negatives without SOA and
 		// TTL-0 records are never stored.
 		return
 	}
@@ -513,9 +515,6 @@ func (c *Cache) SetMaxEntries(n int) {
 	c.maxEntries = n
 	c.evictLocked()
 }
-
-// MaxAllowedEntries returns the upper bound enforced on cache sizes.
-func MaxAllowedEntries() int { return maxAllowedCacheEntries }
 
 // DefaultMaxEntries returns the bounded default the blipd config and
 // management API substitute when 0 is passed: 0 never means unlimited on

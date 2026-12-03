@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/twobip/BlipDNS/internal/filter"
 )
 
 // maxClientGroups caps one push so a misconfigured controller cannot exhaust
@@ -122,7 +124,7 @@ func ValidateClientGroup(g ClientGroup) error {
 		// Accept the documented "/dns-query/<id>" form; the path segment is
 		// what the DoH listener actually yields. Fold before the "*" test so
 		// "/dns-query/*" is the same selector as "*".
-		id := strings.TrimPrefix(c, "/dns-query/")
+		id := filter.FoldClientID(c)
 		if id == "*" {
 			if exclude {
 				return fmt.Errorf("group %q: \"!*\" is not a valid DoH client exclusion", label)
@@ -291,7 +293,7 @@ func normalizeGroupClient(raw string) string {
 		s = strings.TrimSpace(s[1:])
 	}
 	if s != "*" {
-		s = strings.ToLower(strings.TrimPrefix(s, "/dns-query/"))
+		s = filter.FoldClientID(s)
 	}
 	if neg {
 		return "!" + s

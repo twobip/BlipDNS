@@ -53,13 +53,6 @@ func (b *Bus) TrySubscribe() (ch chan Event, backlog []Event, ok bool) {
 	return ch, backlog, true
 }
 
-// SubscriberCount returns the number of live SSE subscribers.
-func (b *Bus) SubscriberCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.subs)
-}
-
 // Unsubscribe removes a channel.
 func (b *Bus) Unsubscribe(ch chan Event) {
 	b.mu.Lock()

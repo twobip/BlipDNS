@@ -227,14 +227,25 @@ func main() {
 		if err := load(ctx); err != nil {
 			log.Printf("blipd: blocklist load: %v (continuing without blocklist)", err)
 		} else if cfg.BlocklistUpdateHours > 0 {
+			// A controller push replaces this list. Stop refreshing once the
+			// checksum differs from what we loaded last, or the ticker would
+			// silently overwrite the fleet list and make blipc warn about an
+			// "external writer" that is this very daemon.
+			loaded := bl.Checksum()
 			go func() {
 				ticker := time.NewTicker(time.Duration(cfg.BlocklistUpdateHours) * time.Hour)
 				defer ticker.Stop()
 				for range ticker.C {
+					if bl.Checksum() != loaded {
+						log.Printf("blipd: blocklist is managed by the controller; local refresh stopped")
+						return
+					}
 					log.Printf("blipd: refreshing blocklist from %d sources", len(urls))
 					if err := load(context.Background()); err != nil {
 						log.Printf("blipd: blocklist refresh: %v", err)
+						continue
 					}
+					loaded = bl.Checksum()
 				}
 			}()
 		}

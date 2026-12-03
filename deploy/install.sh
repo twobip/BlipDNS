@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Install BlipDNS as a systemd service. Must be run as root (sudo ./install.sh).
+# Install BlipDNS as a systemd service from a local checkout (builds blipd
+# with the local Go toolchain; no release download, so no signature gate).
+# This is the offline/dev path. The supported deployment path is the signed
+# release installer: scripts/install-blipd.sh.
+# Must be run as root (sudo ./install.sh).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

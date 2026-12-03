@@ -571,37 +571,13 @@ func unescapeQueryValue(v string) (string, error) {
 // negative reply (the SOA of an NXDOMAIN). Zero means there is no TTL to
 // promise, so the caller answers "no-store" (RFC 8484 §5.1).
 func dohMaxAge(resp *dns.Msg) uint32 {
-	if resp == nil {
+	// Same walk as the response cache (RFC 2308 included), so the advertised
+	// HTTP freshness never exceeds what the cache will actually serve.
+	ttl := cache.MinTTL(resp)
+	if ttl <= 0 {
 		return 0
 	}
-	min, seen := uint32(0), false
-	update := func(rr dns.RR) {
-		if rr == nil || rr.Header() == nil {
-			return
-		}
-		t := rr.Header().Ttl
-		// RFC 2308 §3: negative answers cache for min(SOA TTL, SOA
-		// minimum) — mirror cache.minTTL so the advertised HTTP
-		// freshness never exceeds the actual negative-cache TTL.
-		if soa, ok := rr.(*dns.SOA); ok && soa.Minttl < t {
-			t = soa.Minttl
-		}
-		if !seen || t < min {
-			min, seen = t, true
-		}
-	}
-	// Two plain loops: the old [][]dns.RR{...} literal built a 2-elem
-	// slice header per DoH response.
-	for _, rr := range resp.Answer {
-		update(rr)
-	}
-	for _, rr := range resp.Ns {
-		update(rr)
-	}
-	if !seen {
-		return 0
-	}
-	return min
+	return uint32(ttl / time.Second)
 }
 
 // ServeDNS implements dns.Handler for classic DNS.
@@ -914,8 +890,6 @@ func sanitizeBailiwick(qname string, m *dns.Msg) {
 	if qn == "" {
 		// Without a query name we cannot judge bailiwick: drop Answer and
 		// Ns/Extra except OPT rather than serve attacker glue.
-		var keptNs []dns.RR
-		_ = keptNs
 		m.Answer = nil
 		m.Ns = nil
 		keptExtra := m.Extra[:0]
@@ -1189,14 +1163,10 @@ func normalizeResponseOPT(out, req *dns.Msg, do bool) {
 // answering REFUSED/SERVFAIL to a forged source makes blipd a reflector.
 // Only the pre-routing sheds (nil source, ACL, rate limit) set it; policy
 // blocks and upstream errors still reply (TCP/DoH always reply).
-func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, proto string, isUDP bool, req *dns.Msg, trace ...*queryTrace) (*dns.Msg, bool) {
+func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, proto string, isUDP bool, req *dns.Msg, tr *queryTrace) (*dns.Msg, bool) {
 	start := time.Now()
-	// Slow-query tracing is opt-in: trace is nil (and stays nil) unless
-	// slow_query_ms is set, so the common path pays one nil compare.
-	var tr *queryTrace
-	if len(trace) > 0 {
-		tr = trace[0]
-	}
+	// Slow-query tracing is opt-in: tr is nil unless slow_query_ms is set, so
+	// the common path pays one nil compare.
 	// Nil guards: never dereference a nil request or server. A nil request
 	// cannot be replied to meaningfully; refuse with an empty message.
 	if req == nil {

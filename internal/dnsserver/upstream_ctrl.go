@@ -73,17 +73,12 @@ func (s *Server) Upstream() ([]upstream.UpstreamServer, []upstream.UpstreamRoute
 	return p.Servers(), p.Routes(), p.Bootstrap()
 }
 
-// upstreamFor selects the resolver for a query. Order (per the settings model):
-// a matching conditional-forwarding route (name + optional client CIDR) first;
-// then the automatic rotation. The per-policy upstream override is applied by
-// the caller when routeResolved is false.
-func (s *Server) upstreamFor(name string, clientIP net.IP) (r upstream.Resolver, routeResolved bool) {
-	return s.upstreamForWithPool(s.safePool(), name, clientIP)
-}
-
-// upstreamForWithPool is upstreamFor against an already-snapshotted pool so
-// the hot path takes one RLock per query instead of three (Match + Auto +
-// LabelFor each locked separately).
+// upstreamForWithPool selects the resolver for a query. Order (per the
+// settings model): a matching conditional-forwarding route (name + optional
+// client CIDR) first; then the automatic rotation. The per-policy upstream
+// override is applied by the caller when routeResolved is false. It takes an
+// already-snapshotted pool so the hot path takes one RLock per query instead
+// of three (Match + Auto + LabelFor each locked separately).
 func (s *Server) upstreamForWithPool(p *upstream.ResolverPool, name string, clientIP net.IP) (r upstream.Resolver, routeResolved bool) {
 	if p != nil {
 		if m := p.Match(name, clientIP); m != nil {
@@ -133,15 +128,10 @@ func (s *Server) overrideResolver(spec string) (upstream.Resolver, error) {
 	return actual.(upstream.Resolver), nil
 }
 
-// upstreamLabel returns a short display label for the resolver used to answer
-// a query, for query-log attribution. A per-policy override that actually
-// took effect is labeled with its spec; otherwise the pool names the resolver
-// (named server or automatic rotation).
-func (s *Server) upstreamLabel(resolver upstream.Resolver, matchedRoute bool, override string) string {
-	return upstreamLabelWithPool(s.safePool(), resolver, matchedRoute, override)
-}
-
-// upstreamLabelWithPool is upstreamLabel against an already-snapshotted pool.
+// upstreamLabelWithPool returns a short display label for the resolver used to
+// answer a query, for query-log attribution. A per-policy override that
+// actually took effect is labeled with its spec; otherwise the pool names the
+// resolver (named server or automatic rotation).
 func upstreamLabelWithPool(p *upstream.ResolverPool, resolver upstream.Resolver, matchedRoute bool, override string) string {
 	if !matchedRoute && override != "" {
 		return "override: " + override
