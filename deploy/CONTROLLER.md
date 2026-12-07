@@ -24,7 +24,7 @@ go build -o bin/blipc ./cmd/blipc
 Config (`/etc/blipc/blipc.yaml`):
 
 ```yaml
-listen: "127.0.0.1:8500"
+listen: "0.0.0.0:8500"
 # trusted_proxies: ["127.0.0.1/32", "::1/128"]  # required behind a
 #   TLS-terminating proxy: without it client IPs show the proxy, session
 #   cookies mint without Secure, and CSRF origin checks use the internal host.

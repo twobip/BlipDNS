@@ -498,9 +498,11 @@ if [ ! -f "$CONFIG_DIR/blipc.yaml" ]; then
   cat > "$CONFIG_DIR/blipc.yaml" <<'EOF'
 # BlipDNS controller configuration
 # See: https://github.com/twobip/BlipDNS
-# H4: loopback-first default. To expose the dashboard, change to 0.0.0.0:8500
-# only behind an isolated mgmt VLAN (or reverse proxy with auth/TLS).
-listen: "127.0.0.1:8500"
+# First-run default: bind all interfaces so the setup wizard is reachable.
+# Dashboard TLS is on by default; claim the controller immediately, then the
+# wizard saves the permanent bind address. Use 127.0.0.1:8500 behind a proxy
+# or SSH tunnel if the host is directly internet-facing.
+listen: "0.0.0.0:8500"
 # username / password_hash can also be set via BLIPC_USER / BLIPC_PASS_HASH env vars.
 # username: blip
 # password_hash: $2b$12$...   # bcrypt hash from: blipctl hash <password>

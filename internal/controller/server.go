@@ -651,16 +651,12 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	// Only a direct loopback peer may claim without the token. A trusted
-	// proxy on loopback is not "same-box access": its clients reach us
-	// remotely (and a proxy that omits XFF would otherwise be enough to
-	// claim the controller).
-	directLoopback := isLoopbackIP(peerIP(r)) && !s.getTrust().IsTrustedPeer(r)
-	if !directLoopback {
-		if s.setupToken == "" || !constantTimeEq(req.Token, s.setupToken) {
-			http.Error(w, "setup requires a setup token or direct loopback access", http.StatusForbidden)
-			return
-		}
+	// First-claim by default: the standalone daemon leaves setupToken empty,
+	// so whoever reaches /setup first becomes the administrator. Embedders
+	// that pass a token get the optional stricter check.
+	if s.setupToken != "" && !constantTimeEq(req.Token, s.setupToken) {
+		http.Error(w, "invalid setup token", http.StatusForbidden)
+		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	if len(req.Username) < 1 || len(req.Username) > 64 {
@@ -691,13 +687,6 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.Configure(req.Username, string(hash)) {
 		http.Error(w, "setup already completed", http.StatusForbidden)
 		return
-	}
-	// The one-time token is spent: remove the 0600 file so it does not
-	// linger as a credential on disk.
-	if s.setupToken != "" && s.configPath != "" {
-		if err := os.Remove(s.configPath + ".setup-token"); err != nil && !os.IsNotExist(err) {
-			log.Printf("blipc: setup token cleanup: %v", err)
-		}
 	}
 	id, err := s.auth.Login(req.Username, req.Password, s.clientIP(r))
 	if err != nil {

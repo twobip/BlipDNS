@@ -1,8 +1,10 @@
-# H4: loopback-first default. Bind 127.0.0.1:8500 and put a TLS-terminating
-# reverse proxy (nginx/caddy, see deploy/reverse-proxy.md) in front for remote
-# access. Binding 0.0.0.0:8500 without a proxy exposes session cookies in
-# cleartext on the LAN.
-listen: "127.0.0.1:8500"
+# First-run default: bind all interfaces so a LAN browser can reach the setup
+# wizard without editing this file. The wizard asks for the permanent bind
+# address and saves it here; dashboard TLS is on by default. Plain HTTP on
+# 0.0.0.0 is refused unless allow_plain_remote is set or a trusted proxy is
+# configured. Claim the controller immediately: anyone who reaches an
+# unconfigured /setup becomes the administrator.
+listen: "0.0.0.0:8500"
 # Reverse proxy: when blipc sits behind nginx/caddy on the same host (or a
 # known proxy), list the proxy addresses here so X-Forwarded-For/Proto/Host
 # are trusted for client-IP logging, brute-force buckets, Secure cookies and
@@ -22,11 +24,11 @@ listen: "127.0.0.1:8500"
 # To opt back into plaintext (loopback or behind a TLS-terminating proxy
 # only): dashboard_tls: false. Plain HTTP on 0.0.0.0 is refused at startup
 # unless you set allow_plain_remote: true to acknowledge sniffing.
-# Headless servers: keep listen on 127.0.0.1:8500 and put a TLS-terminating
-# proxy in front (see deploy/reverse-proxy.md), use dashboard_tls (default
-# on), or use `ssh -L 8500:127.0.0.1:8500 user@host`. Directly-exposed plain
-# HTTP on 0.0.0.0 with no trusted proxy is refused at startup; behind a
-# TLS-terminating proxy (trusted_proxies set) it starts with a warning.
+# Headless servers can bind 127.0.0.1:8500 and put a TLS-terminating proxy in
+# front (see deploy/reverse-proxy.md), or use `ssh -L 8500:127.0.0.1:8500`.
+# Directly-exposed plain HTTP on 0.0.0.0 with no trusted proxy is refused at
+# startup; behind a TLS-terminating proxy (trusted_proxies set) it starts with
+# a warning.
 # allow_plain_remote: true acknowledges sniffable session cookies for a
 # directly-exposed plaintext listener.
 # allow_plain_remote: false

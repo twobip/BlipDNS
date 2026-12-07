@@ -1393,7 +1393,7 @@ func TestServerFirstRunSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	fleet := NewFleet(cfgPath)
-	// No token: only a direct loopback peer may claim the controller.
+	// Standalone default: first-claim, no token.
 	srv := NewServerWithConfig("", "", fleet, nil, cfgPath, "")
 	body, _ := json.Marshal(map[string]string{
 		"username": "admin",
@@ -1401,7 +1401,6 @@ func TestServerFirstRunSetup(t *testing.T) {
 		"confirm":  "correct horse",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
-	req.RemoteAddr = "127.0.0.1:1234"
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1419,7 +1418,6 @@ func TestServerFirstRunSetup(t *testing.T) {
 		t.Fatalf("setup session status = %d", protectedRec.Code)
 	}
 	again := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
-	again.RemoteAddr = "127.0.0.1:1234"
 	againRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(againRec, again)
 	if againRec.Code != http.StatusForbidden {
@@ -1442,39 +1440,6 @@ func TestServerFirstRunSetup(t *testing.T) {
 	}
 	if bcrypt.CompareHashAndPassword([]byte(saved.PasswordHash), []byte("correct horse")) != nil {
 		t.Fatal("saved password hash does not validate")
-	}
-}
-
-func TestServerFirstRunSetupTrustedProxyLoopbackNeedsToken(t *testing.T) {
-	srv := NewServerWithConfig("", "", NewFleet(""), nil, "", "")
-	srv.fleet.SetTrustedProxiesDefault([]string{"127.0.0.1/32"})
-	body, _ := json.Marshal(map[string]string{
-		"username": "admin",
-		"password": "correct horse",
-		"confirm":  "correct horse",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("trusted proxy loopback without token = %d, want 403", rec.Code)
-	}
-}
-
-func TestServerFirstRunSetupRemoteNeedsToken(t *testing.T) {
-	srv := NewServerWithConfig("", "", NewFleet(""), nil, "", "")
-	body, _ := json.Marshal(map[string]string{
-		"username": "admin",
-		"password": "correct horse",
-		"confirm":  "correct horse",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
-	req.RemoteAddr = "198.51.100.7:1234"
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("remote setup without token = %d, want 403", rec.Code)
 	}
 }
 

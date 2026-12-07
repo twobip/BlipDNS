@@ -131,12 +131,10 @@ func main() {
 		cfg.PasswordHash = os.Getenv("BLIPC_PASS_HASH")
 	}
 	if cfg.Listen == "" {
-		// F-04: secure-by-default. The deploy template already uses
-		// 127.0.0.1:8500; the code default matches it so a missing `listen`
-		// never silently exposes cleartext HTTP + session cookies on all
-		// interfaces. Operators needing LAN access must opt in explicitly
-		// (prefer dashboard_tls + reverse proxy, see deploy/reverse-proxy.md).
-		cfg.Listen = "127.0.0.1:8500"
+		// First-run default: bind all interfaces so the setup wizard is
+		// reachable from a LAN browser without editing the config. Dashboard
+		// TLS defaults on; the wizard asks for the permanent bind address.
+		cfg.Listen = "0.0.0.0:8500"
 	}
 
 	fleet := controller.NewFleet(*cfgPath)
@@ -261,24 +259,18 @@ func main() {
 	}
 	// Effective dashboard scheme is needed for the first-run setup URL.
 	dashboardTLS := effectiveDashboardTLS(cfg)
-	// First-run bootstrap: no admin exists yet. Generate a 0600 one-time
-	// token beside the config so remote/behind-proxy setup works without
-	// turning the first visitor into the administrator. A direct loopback
-	// peer may still use /setup without the token.
+	// First-run bootstrap: no admin exists yet. AdGuard-style first-claim:
+	// whoever opens /setup first becomes the administrator. The default bind
+	// is all interfaces so a LAN client can reach it without editing config;
+	// the wizard asks for the permanent bind and saves it for the next boot.
 	authConfigured := cfg.Username != "" && authPass != "" && controller.NewAuth(cfg.Username, authPass).Configured()
-	setupToken := strings.TrimSpace(os.Getenv("BLIPC_SETUP_TOKEN"))
 	if !authConfigured {
-		if setupToken == "" {
-			if tok, path, err := controller.EnsureSetupToken(*cfgPath); err == nil {
-				setupToken = tok
-				log.Printf("blipc: first-run setup token written to %s (0600); append #token=<contents> to /setup for remote setup", path)
-			} else {
-				log.Printf("blipc: first-run setup token unavailable (%v); setup is loopback-only", err)
-			}
+		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], setupURLHost(cfg.Listen))
+		if !isLoopbackListen(cfg.Listen) {
+			log.Printf("blipc: WARNING first-run setup is reachable on %s: anyone who can reach it can claim the controller. Claim it now, or bind 127.0.0.1 until setup.", cfg.Listen)
 		}
-		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], cfg.Listen)
 	}
-	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, setupToken)
+	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped
 	// cross-site posts). Explicit `strict_csrf: false` restores the legacy
 	// compat mode for API clients that omit Origin/Sec-Fetch-Site.
@@ -451,6 +443,39 @@ func refusePlainRemote(listen string, dashboardTLS, allowPlainRemote bool, trust
 	return !dashboardTLS && !allowPlainRemote && !isLoopbackListen(listen) && len(trustedProxies) == 0
 }
 
+// setupURLHost turns a wildcard listener into a URL a browser can open,
+// preferring the first non-loopback IPv4 address and falling back to localhost.
+func setupURLHost(listen string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return listen
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return net.JoinHostPort(host, port)
+	}
+	if ifs, err := net.Interfaces(); err == nil {
+		for _, iface := range ifs {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, _ := iface.Addrs()
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip4 := ip.To4(); ip4 != nil && !ip4.IsLoopback() {
+					return net.JoinHostPort(ip4.String(), port)
+				}
+			}
+		}
+	}
+	return net.JoinHostPort("localhost", port)
+}
+
 func isLoopbackListen(addr string) bool {
 	h, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -483,7 +508,7 @@ func restoreBlocklistSettings(fleet *controller.Fleet, sources, disabled []strin
 }
 
 func load(path string) (*config, error) {
-	c := &config{Listen: "127.0.0.1:8500"}
+	c := &config{Listen: "0.0.0.0:8500"}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		// not fatal: allow running with zero instances (add via UI)

@@ -115,7 +115,7 @@ If systemd is not available, run blipc manually and keep it running:
 sudo /usr/local/bin/blipc -config /etc/blipc/blipc.yaml
 ```
 
-Copy the setup URL printed by blipc. For a remote or proxied connection, append `#token=<contents>` using the one-time token written to `/etc/blipc/blipc.yaml.setup-token` (0600); the journal prints the path, never the token. A direct loopback connection may open `/setup` without it. The wizard walks through three steps: administrator account (an **8–72 character** password, you are signed in automatically), dashboard bind address (applies after a controller restart), and adopting a blipd instance (skippable). After the account is created, setup is disabled and the token is no longer accepted.
+Copy the setup URL printed by blipc. The wizard walks through three steps: administrator account (an **8–72 character** password, you are signed in automatically), dashboard bind address (asked here and applied after a controller restart), and adopting a blipd instance (skippable). There is no setup token: whoever opens `/setup` first claims the controller. Claim it immediately after install; until the account exists, anyone who can reach the listener can become administrator. If someone else claims it, stop blipc and remove `username`, `password`, and `password_hash` from `/etc/blipc/blipc.yaml`, then restart.
 
 Both scripts accept an optional argument: `master` (default), `stable`, or a version tag (e.g. `v1.2.3`), plus the `--install-deps` option. They clone the repo, build from source, and install under `/usr/local/bin` with secure config directories.
 
