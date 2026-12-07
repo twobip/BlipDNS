@@ -78,3 +78,21 @@ func TestStartupRestorePreservesBlocklistSources(t *testing.T) {
 		}
 	}
 }
+
+func TestSetupURLHost(t *testing.T) {
+	if got := setupURLHost("127.0.0.1:8500"); got != "127.0.0.1:8500" {
+		t.Fatalf("explicit host = %q", got)
+	}
+	if got := setupURLHost("0.0.0.0:8500"); strings.Contains(got, "0.0.0.0") || !strings.HasSuffix(got, ":8500") {
+		t.Fatalf("wildcard host = %q, want a browser-usable host:8500", got)
+	}
+	if got := setupURLHost("not-an-address"); got != "not-an-address" {
+		t.Fatalf("malformed = %q", got)
+	}
+	if got := setupURLHost("[::]:8500"); strings.Contains(got, "[::]") {
+		t.Fatalf("IPv6 wildcard = %q, want a usable host", got)
+	}
+	if got := setupURLHost(":8500"); strings.Contains(got, "0.0.0.0") || !strings.HasSuffix(got, ":8500") {
+		t.Fatalf("empty host = %q, want a usable host:8500", got)
+	}
+}

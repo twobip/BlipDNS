@@ -6,14 +6,22 @@
   var skipBtn = document.getElementById("setup-skip");
   var nav = document.getElementById("setup-nav");
 
-  // The daemon writes a one-time 0600 setup token; append #token=... to
-  // /setup. Direct loopback setup without a token is also allowed.
+  // Optional embedder token; the standalone daemon uses first-claim.
   var setupToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") || "";
   if (setupToken) window.history.replaceState(null, "", window.location.pathname + window.location.search);
   var step = 1;
   var accountDone = false;
   var adopted = false;
-  var initialBind = { host: window.location.hostname, port: window.location.port || (window.location.protocol === "https:" ? "443" : "80") };
+  var arrivalHost = window.location.hostname;
+  var arrivalPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+  // A direct LAN IP is a valid permanent bind and keeps the dashboard off
+  // other interfaces. A proxy hostname/443 is not: bind the backend's own
+  // default host/port instead.
+  var isIPLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(arrivalHost) || arrivalHost.indexOf(":") >= 0;
+  var initialBind = {
+    host: isIPLiteral ? arrivalHost : "0.0.0.0",
+    port: (arrivalPort === "443" || arrivalPort === "80") ? "8500" : arrivalPort
+  };
 
   function $(id) { return document.getElementById(id); }
   function fail(msg) { err.textContent = msg; err.classList.add("show"); }
@@ -77,13 +85,13 @@
     });
   });
 
-  // Step 2: bind address. Saved only when changed; needs a restart to apply.
+  // Step 2: bind address. Always persist the chosen address: accepting the
+  // prefilled arrival host must not leave the shipped 0.0.0.0 wildcard on disk.
   function saveBind() {
     var host = $("bind-host").value.trim();
     var port = $("bind-port").value.trim();
     if (!host) { fail("Interface/host is required."); return Promise.resolve(false); }
     if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) { fail("Port must be 1-65535."); return Promise.resolve(false); }
-    if (host === initialBind.host && port === String(initialBind.port)) return Promise.resolve(true);
     nextBtn.disabled = true;
     return api("/api/setup/listen", { listen: host + ":" + port }).then(function (res) {
       nextBtn.disabled = false;

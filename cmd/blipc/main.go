@@ -135,6 +135,7 @@ func main() {
 		// reachable from a LAN browser without editing the config. Dashboard
 		// TLS defaults on; the wizard asks for the permanent bind address.
 		cfg.Listen = "0.0.0.0:8500"
+		log.Printf("blipc: no listen configured; defaulting to %s (all interfaces)", cfg.Listen)
 	}
 
 	fleet := controller.NewFleet(*cfgPath)
@@ -269,6 +270,7 @@ func main() {
 		if !isLoopbackListen(cfg.Listen) {
 			log.Printf("blipc: WARNING first-run setup is reachable on %s: anyone who can reach it can claim the controller. Claim it now, or bind 127.0.0.1 until setup.", cfg.Listen)
 		}
+		log.Printf("blipc: setup uses a self-signed certificate; if the browser rejects the address, add it to tls_san or use the machine hostname")
 	}
 	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped

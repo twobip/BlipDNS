@@ -1401,6 +1401,7 @@ func TestServerFirstRunSetup(t *testing.T) {
 		"confirm":  "correct horse",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
+	req.RemoteAddr = "198.51.100.7:1234" // first-claim works remotely by design
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
