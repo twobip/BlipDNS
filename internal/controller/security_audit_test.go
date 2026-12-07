@@ -73,7 +73,7 @@ func TestReadKeyDeniedQueryHistory(t *testing.T) {
 	}
 
 	for _, path := range []string{"/api/queries", "/api/clients", "/api/client-names", "/api/events", "/api/upstream-errors",
-		"/api/settings", "/api/instances", "/api/instances/update", "/api/records", "/api/client-groups", "/api/blocklist", "/api/blocklist/export",
+		"/api/settings", "/api/instances", "/api/instances/update", "/api/update", "/api/records", "/api/client-groups", "/api/blocklist", "/api/blocklist/export",
 		"/api/blocklist/sources", "/api/blocklist/status", "/api/doh-mobileconfig",
 		"/api/instances/demo/policies", "/api/instances/demo/adopt/status"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -256,8 +256,8 @@ func TestClientIPGarbageXFFNeverFallsThrough(t *testing.T) {
 	if got := trust.ClientIP(mk("9.9.9.9", "1.2.3.4")); got != "9.9.9.9" {
 		t.Fatalf("valid XFF: got %q, want 9.9.9.9", got)
 	}
-	if got := trust.ClientIP(mk("", "1.2.3.4")); got != "1.2.3.4" {
-		t.Fatalf("CF without XFF: got %q, want 1.2.3.4", got)
+	if got := trust.ClientIP(mk("", "1.2.3.4")); got != "10.1.2.3" {
+		t.Fatalf("CF without XFF: got %q, want direct peer (CF is not trusted)", got)
 	}
 }
 
@@ -344,5 +344,30 @@ func TestAllowInsecurePersists(t *testing.T) {
 	}
 	if !back.AllowInsecure {
 		t.Fatal("allow_insecure lost on round trip")
+	}
+}
+
+// A trusted proxy on loopback must not exempt every proxied caller from the
+// login lockout; only a direct loopback peer is same-box access.
+func TestLoginTrustedProxyLoopbackNotExempt(t *testing.T) {
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), nil, "", "")
+	srv.fleet.SetTrustedProxiesDefault([]string{"127.0.0.1/32"})
+	h := srv.Handler()
+	bad, _ := json.Marshal(map[string]string{"username": "admin", "password": "wrong"})
+	for i := 0; i < maxLoginFails; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(bad))
+		req.RemoteAddr = "127.0.0.1:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status=%d, want 401", i, rec.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(bad))
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d, want 429 (proxy loopback must not bypass lockout)", rec.Code)
 	}
 }

@@ -3,12 +3,13 @@
 # install-blipd.sh — install the BlipDNS resolver daemon (blipd)
 # and set up a systemd service for blipd.
 #
-# Usage:  curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipd.sh | sudo bash
+# Usage:  download this script from a pinned release tag, inspect it, then run
+#         sudo bash install-blipd.sh
 # Optional: append --install-deps to install prerequisites (curl, CA certs) first.
 #           append --build-from-source to clone + build instead of downloading a release binary.
 #
-# M16: avoid blind curl|sh when you can. Prefer downloading the installer,
-# verifying it against the pinned git ref, then running it:
+# Do not pipe a moving master URL to root: the script embeds the release
+# signature trust anchor, so the pipe trusts the mirror before verification.
 #   curl -fsSL --proto '=https' --tlsv1.2 \
 #     https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipd.sh -o /tmp/install-blipd.sh
 #   # verify: compare sha256 against the value published for the release/tag,
@@ -569,15 +570,19 @@ rate_limit_qps: 20
 #     priority: 2
 #     timeout_sec: 5
 EOF
-  sed -i "s/__BLIP_ADMIN_TOKEN__/$ADMIN_TOKEN/" "$CONFIG_DIR/blipd.yaml"
-  chmod 640 "$CONFIG_DIR/blipd.yaml"
-  chown root:blip "$CONFIG_DIR/blipd.yaml"
+  cfg_tmp="$(mktemp "$CONFIG_DIR/.blipd.yaml.XXXXXX")"
+  TOKEN="$ADMIN_TOKEN" awk '{ gsub(/__BLIP_ADMIN_TOKEN__/, ENVIRON["TOKEN"]) } 1' "$CONFIG_DIR/blipd.yaml" > "$cfg_tmp"
+  chmod 640 "$cfg_tmp"
+  chown root:blip "$cfg_tmp"
+  mv -f "$cfg_tmp" "$CONFIG_DIR/blipd.yaml"
   log "admin token saved in $CONFIG_DIR/blipd.yaml (do not share it)"
 elif grep -Eq '^[[:space:]]*admin_token:[[:space:]]*("replace-me-with-a-secret-token"|replace-me-with-a-secret-token|"__BLIP_ADMIN_TOKEN__"|__BLIP_ADMIN_TOKEN__|""|null|)[[:space:]]*$' "$CONFIG_DIR/blipd.yaml"; then
   ADMIN_TOKEN="$(generate_admin_token)"
-  sed -i -E "s|^([[:space:]]*admin_token:)[[:space:]].*$|\\1 \\\"$ADMIN_TOKEN\\\"|" "$CONFIG_DIR/blipd.yaml"
-  chmod 640 "$CONFIG_DIR/blipd.yaml"
-  chown root:blip "$CONFIG_DIR/blipd.yaml"
+  cfg_tmp="$(mktemp "$CONFIG_DIR/.blipd.yaml.XXXXXX")"
+  TOKEN="$ADMIN_TOKEN" awk '/^[[:space:]]*admin_token:/ { sub(/admin_token:.*/, "admin_token: \"" ENVIRON["TOKEN"] "\"") } { print }' "$CONFIG_DIR/blipd.yaml" > "$cfg_tmp"
+  chmod 640 "$cfg_tmp"
+  chown root:blip "$cfg_tmp"
+  mv -f "$cfg_tmp" "$CONFIG_DIR/blipd.yaml"
   log "replaced the placeholder admin token in $CONFIG_DIR/blipd.yaml (do not share it)"
 fi
 chmod 640 "$CONFIG_DIR/blipd.yaml"

@@ -3,13 +3,14 @@
 # install-blipc.sh — install the BlipDNS controller (blipc) and CLI (blipctl)
 # and set up a systemd service for blipc.
 #
-# Usage:  curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh | sudo bash
+# Usage:  download this script from a pinned release tag, inspect it, then run
+#         sudo bash install-blipc.sh
 # Optional: append --install-deps to install prerequisites (curl, CA certs) first.
 #           append --build-from-source to clone + build instead of downloading release binaries.
 #           append --local to build from the current checkout instead of downloading or cloning.
 #
-# M16: avoid blind curl|sh when you can. Prefer downloading the installer,
-# verifying it against the pinned git ref, then running it:
+# Do not pipe a moving master URL to root: the script embeds the release
+# signature trust anchor, so the pipe trusts the mirror before verification.
 #   curl -fsSL --proto '=https' --tlsv1.2 \
 #     https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh -o /tmp/install-blipc.sh
 #   # verify: compare sha256 against the value published for the release/tag,

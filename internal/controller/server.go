@@ -511,6 +511,7 @@ func readScopeDenied(path string) bool {
 		"/api/settings",
 		"/api/instances",
 		"/api/instances/update",
+		"/api/update",
 		"/api/records",
 		"/api/client-groups",
 		"/api/blocklist",
@@ -532,6 +533,14 @@ func readScopeDenied(path string) bool {
 		return true
 	}
 	return false
+}
+
+func peerIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // bearerToken extracts a "Bearer <token>" API key from the request.
@@ -572,7 +581,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	id, err := s.auth.Login(req.Username, req.Password, s.clientIP(r))
+	// A trusted proxy on loopback must not make every proxied caller
+	// "loopback": that would disable the lockout. Only a direct loopback
+	// peer is exempt.
+	exempt := isLoopbackIP(peerIP(r)) && !s.getTrust().IsTrustedPeer(r)
+	id, err := s.auth.LoginFrom(req.Username, req.Password, s.clientIP(r), exempt)
 	if err != nil {
 		// Audit every attempt. Without this, a credential attack leaves no
 		// trace anywhere: the only other audit lines cover self-update,
@@ -638,10 +651,16 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	// setupMu is held for the whole handler, so these fields are stable. A
-	// token is optional: the standalone daemon deliberately uses first-claim
-	// setup (the operator starts it manually via systemd); embedders that
-	// pass a token get the additional check.
+	// Without a setup token, only a direct loopback peer may claim the
+	// controller. This keeps the embedded/first-boot path working while an
+	// exposed controller cannot be taken over by the first visitor.
+	if s.setupToken == "" && !isLoopbackIP(s.clientIP(r)) {
+		http.Error(w, "setup requires a setup token or loopback access", http.StatusForbidden)
+		return
+	}
+	// setupMu is held for the whole handler, so these fields are stable.
+	// A token is optional only for loopback callers; embedders and remote
+	// deployments pass the 0600 setup token from EnsureSetupToken.
 	wantToken := s.setupToken
 	if wantToken != "" && !constantTimeEq(req.Token, wantToken) {
 		http.Error(w, "invalid setup token", http.StatusForbidden)
@@ -660,7 +679,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "passwords do not match", http.StatusBadRequest)
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
 	if err != nil {
 		http.Error(w, "could not secure password", http.StatusInternalServerError)
 		return

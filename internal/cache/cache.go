@@ -37,6 +37,21 @@ const maxAllowedCacheEntries = 1000000
 // after construction (documented as dangerous).
 const defaultMaxEntries = 100000
 
+// A count-only cap is not a memory cap: each entry holds a full dns.Msg, and
+// an attacker zone can return large EDNS answers. Budget the wire size too,
+// assuming 4 KiB per entry unless the actual message is larger.
+const (
+	cacheBytesPerEntry = 4096
+	maxCacheBytes      = 512 << 20
+)
+
+func cacheBytesFor(maxEntries int) int64 {
+	if maxEntries <= 0 {
+		return 0 // explicit unlimited
+	}
+	return min(int64(maxEntries)*cacheBytesPerEntry, int64(maxCacheBytes))
+}
+
 // maxInflightUpstream bounds concurrent upstream fetches (singleflight
 // misses) so a cache-bypass flood cannot park thousands of goroutines/FDs on
 // stalled upstreams. DoHit queues up to maxInflightWait for a slot and sheds
@@ -91,6 +106,7 @@ const janitorInterval = time.Minute
 type entry struct {
 	key    Key
 	msg    *dns.Msg
+	size   int64 // approximate wire size, for the byte budget
 	expire time.Time
 	hits   atomic.Uint64
 	elem   *list.Element
@@ -105,6 +121,8 @@ type Cache struct {
 	lru        *list.List
 	ttlCap     time.Duration
 	maxEntries int
+	maxBytes   int64
+	bytes      int64
 	group      singleflight.Group
 	now        func() time.Time
 	stopCh     chan struct{}
@@ -135,6 +153,7 @@ func New(ttlCap time.Duration, maxEntries int) *Cache {
 		lru:        list.New(),
 		ttlCap:     ttlCap,
 		maxEntries: maxEntries,
+		maxBytes:   cacheBytesFor(maxEntries),
 		now:        time.Now,
 		stopCh:     make(chan struct{}),
 	}
@@ -193,10 +212,14 @@ func (c *Cache) purgeExpired() {
 	for _, k := range expired {
 		if e, ok := c.items[k]; ok && now.After(e.expire) {
 			delete(c.items, k)
+			c.bytes -= e.size
 			if e.elem != nil {
 				c.lru.Remove(e.elem)
 			}
 		}
+	}
+	if c.bytes < 0 {
+		c.bytes = 0
 	}
 }
 
@@ -221,7 +244,7 @@ type Key struct {
 
 // KeyOf returns the cache key for the first question of m.
 func KeyOf(m *dns.Msg) Key {
-	if len(m.Question) == 0 {
+	if m == nil || len(m.Question) == 0 {
 		return Key{}
 	}
 	q := m.Question[0]
@@ -470,24 +493,27 @@ func (c *Cache) Set(k Key, m *dns.Msg) {
 		ttl = c.ttlCap
 	}
 	cp := m.Copy()
+	size := int64(m.Len())
 	expire := now.Add(ttl)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.items[k]; ok {
-		e.msg = cp
-		e.expire = expire
+		c.bytes += size - e.size
+		e.msg, e.size, e.expire = cp, size, expire
 		c.lru.MoveToFront(e.elem)
+		c.evictLocked()
 		return
 	}
-	e := &entry{key: k, msg: cp}
+	e := &entry{key: k, msg: cp, size: size}
 	e.expire = expire
 	e.elem = c.lru.PushFront(e)
 	c.items[k] = e
+	c.bytes += size
 	c.evictLocked()
 }
 
 func (c *Cache) evictLocked() {
-	for c.maxEntries > 0 && c.lru.Len() > c.maxEntries {
+	for (c.maxEntries > 0 && c.lru.Len() > c.maxEntries) || (c.maxBytes > 0 && c.bytes > c.maxBytes) {
 		last := c.lru.Back()
 		if last == nil {
 			return
@@ -495,6 +521,10 @@ func (c *Cache) evictLocked() {
 		e := last.Value.(*entry)
 		delete(c.items, e.key)
 		c.lru.Remove(last)
+		c.bytes -= e.size
+	}
+	if c.bytes < 0 {
+		c.bytes = 0
 	}
 }
 
@@ -513,6 +543,7 @@ func (c *Cache) SetMaxEntries(n int) {
 		n = maxAllowedCacheEntries
 	}
 	c.maxEntries = n
+	c.maxBytes = cacheBytesFor(n)
 	c.evictLocked()
 }
 
@@ -607,6 +638,7 @@ func (c *Cache) Purge() {
 	defer c.mu.Unlock()
 	c.items = make(map[Key]*entry, len(c.items))
 	c.lru.Init()
+	c.bytes = 0
 }
 
 // Delete drops a single cached entry, e.g. a response discovered (via CNAME
@@ -616,6 +648,10 @@ func (c *Cache) Delete(k Key) {
 	defer c.mu.Unlock()
 	if e, ok := c.items[k]; ok {
 		delete(c.items, k)
+		c.bytes -= e.size
+		if c.bytes < 0 {
+			c.bytes = 0
+		}
 		if e.elem != nil {
 			c.lru.Remove(e.elem)
 		}

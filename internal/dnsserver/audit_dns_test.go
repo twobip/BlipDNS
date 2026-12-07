@@ -215,6 +215,7 @@ func TestChainBlockedNameBearingRdata(t *testing.T) {
 		{"naptr-root", &dns.NAPTR{Hdr: hdr(dns.TypeNAPTR), Replacement: "."}, false},
 		{"caa", &dns.CAA{Hdr: hdr(dns.TypeCAA), Tag: "issue", Value: "blocked.test; validationmethods=dns-01"}, true},
 		{"rp", &dns.RP{Hdr: hdr(dns.TypeRP), Mbox: blocked, Txt: "more.q.test."}, true},
+		{"ptr", &dns.PTR{Hdr: hdr(dns.TypePTR), Ptr: blocked}, true},
 		{"a-owner", &dns.A{Hdr: dns.RR_Header{Name: blocked, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("9.9.9.9")}, true},
 		{"txt-ignored", &dns.TXT{Hdr: hdr(dns.TypeTXT), Txt: []string{blocked}}, false},
 	}

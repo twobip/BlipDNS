@@ -1034,6 +1034,7 @@ func TestServePrivatePTRNeverForwards(t *testing.T) {
 	private := []string{
 		"243.30.168.192.in-addr.arpa.", // 192.168.30.243 (RFC1918)
 		"1.2.254.169.in-addr.arpa.",    // 169.254.2.1   (link-local)
+		"1.0.64.100.in-addr.arpa.",     // 100.64.0.1    (CGNAT)
 		"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa.", // fd00::1 (ULA)
 	}
 	for _, name := range private {

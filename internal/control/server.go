@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -438,6 +439,7 @@ func (s *Server) ServeTLS(addr, certFile, keyFile string) error {
 		// whole-response write deadline would kill idle streams.
 		ReadTimeout: 10 * time.Second,
 		IdleTimeout: 60 * time.Second,
+		TLSConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	return srv.ListenAndServeTLS(certFile, keyFile)
 }

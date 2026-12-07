@@ -5,6 +5,7 @@
 # release installer: scripts/install-blipd.sh.
 # Must be run as root (sudo ./install.sh).
 set -euo pipefail
+umask 077
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_SRC="$HERE/bin/blipd"
@@ -45,10 +46,12 @@ if [[ -f "$CFG_DST" ]]; then
   chown root:"$SVC_USER" "$CFG_DST"
   chmod 640 "$CFG_DST"
 else
-  TOKEN="$(openssl rand -hex 16)"
-  sed "s/__BLIP_ADMIN_TOKEN__/$TOKEN/" "$TPL" > "$CFG_DST"
-  chmod 640 "$CFG_DST"
-  chown root:"$SVC_USER" "$CFG_DST"
+  TOKEN="$(openssl rand -hex 32)"
+  CFG_TMP="$(mktemp "${CFG_DIR}/.blipd.yaml.XXXXXX")"
+  TOKEN="$TOKEN" awk '{ gsub(/__BLIP_ADMIN_TOKEN__/, ENVIRON["TOKEN"]) } 1' "$TPL" > "$CFG_TMP"
+  chown root:"$SVC_USER" "$CFG_TMP"
+  chmod 640 "$CFG_TMP"
+  mv -f "$CFG_TMP" "$CFG_DST"
   echo "   admin token stored in $CFG_DST (never printed; 640 root-owned)"
   echo "   read it with: sudo cat $CFG_DST   (use: blipctl --token-file <(sudo cat $CFG_DST) http://127.0.0.1:8444 ...)"
   echo "   claim code is written to /var/lib/blipd/adopt-code (0600); read it box-locally with: sudo cat /var/lib/blipd/adopt-code"

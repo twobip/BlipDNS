@@ -166,14 +166,16 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	// No crash on a missing ACL: an empty list on a non-loopback bind falls
-	// back to the safe closed default in memory (the daemon cannot persist
-	// it — its own config file is read-only by design) and warns loudly on
-	// every boot. Serving the world needs the explicit open_recursion ack.
-	// Loopback-only binds keep the old warning (tests, single-host setups).
-	if len(allowed) == 0 && !cfg.OpenRecursion && !isLoopbackBind(cfg.DNSAddr) {
+	// No crash on a missing ACL: an empty list on any non-loopback listener
+	// falls back to the safe closed default in memory (the daemon cannot
+	// persist it — its own config file is read-only by design) and warns
+	// loudly on every boot. Serving the world needs the explicit
+	// open_recursion ack. Check every bind, not just dns_addr: a DoH-only
+	// deployment commonly keeps dns_addr on loopback.
+	exposed := listenerExposesBeyondLoopback(cfg.DNSAddr, cfg.DoHAddr, cfg.DoHHTTPAddr)
+	if len(allowed) == 0 && !cfg.OpenRecursion && exposed {
 		def := control.DefaultAllowedNetworks()
-		log.Printf("blipd: WARNING no allowed_networks configured for non-loopback dns_addr %q: answering local networks only (%v); set allowed_networks explicitly, or open_recursion: true to serve the world", cfg.DNSAddr, def)
+		log.Printf("blipd: WARNING no allowed_networks configured for a non-loopback listener (dns=%q doh=%q doh_http=%q): answering local networks only (%v); set allowed_networks explicitly, or open_recursion: true to serve the world", cfg.DNSAddr, cfg.DoHAddr, cfg.DoHHTTPAddr, def)
 		allowed, err = control.ParseAllowedNetworks(def)
 		if err != nil {
 			return nil, err
@@ -256,9 +258,9 @@ func (s *Server) SetTLSCert(c *tls.Certificate) {
 	}
 }
 
-// certTLSConfig returns the hardened TLS config serving the live certificate
-// pair (shared by DoH and, when auto-enabled, the management API).
-func (s *Server) certTLSConfig() *tls.Config {
+// hardenedTLSConfig is the shared TLS policy for every listener: a TLS 1.2
+// floor, AEAD suites only, and the hybrid KEM first.
+func hardenedTLSConfig(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		// GCM/ChaCha only: exclude TLS1.2 CBC-SHA suites (Lucky13/ROBOT
@@ -274,13 +276,31 @@ func (s *Server) certTLSConfig() *tls.Config {
 		},
 		PreferServerCipherSuites: true,
 		CurvePreferences:         []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if c := s.cert.Load(); c != nil {
-				return c, nil
-			}
-			return nil, fmt.Errorf("blipd: no certificate loaded")
-		},
+		GetCertificate:           getCertificate,
 	}
+}
+
+// certTLSConfig returns the hardened TLS config serving the live certificate
+// pair (shared by DoH and, when auto-enabled, the management API).
+func (s *Server) certTLSConfig() *tls.Config {
+	return hardenedTLSConfig(func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if c := s.cert.Load(); c != nil {
+			return c, nil
+		}
+		return nil, fmt.Errorf("blipd: no certificate loaded")
+	})
+}
+
+// TLSConfigFor returns the hardened TLS config for an explicitly loaded
+// certificate pair (DoH cert_file/key_file and -admin-tls-*). Without this
+// those paths inherited Go's default suite list.
+func TLSConfigFor(cert *tls.Certificate) *tls.Config {
+	if cert == nil {
+		return nil
+	}
+	cfg := hardenedTLSConfig(nil)
+	cfg.Certificates = []tls.Certificate{*cert}
+	return cfg
 }
 
 // ManagementTLSConfig returns a TLS config serving the live DoH certificate
@@ -295,6 +315,15 @@ func (s *Server) SetBlockLogger(fn func(client, domain string)) { s.logfn = fn }
 
 // isLoopbackBind reports whether addr binds loopback only. An empty host
 // (":53") binds all interfaces — never loopback (finding 8 precedent).
+func listenerExposesBeyondLoopback(addrs ...string) bool {
+	for _, addr := range addrs {
+		if addr != "" && !isLoopbackBind(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLoopbackBind(addr string) bool {
 	h, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -764,6 +793,8 @@ func rrTarget(rr dns.RR) (string, bool) {
 		return v.Target, v.Target != ""
 	case *dns.DNAME:
 		return v.Target, v.Target != ""
+	case *dns.PTR:
+		return v.Ptr, v.Ptr != ""
 	case *dns.A, *dns.AAAA:
 		name := rr.Header().Name
 		return name, name != ""
@@ -1441,7 +1472,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		// leak). Verified in Go: 192.168.30.1 => IsGlobalUnicast=true.
 		// ponytail: shared 100.64/10 (CGNAT) and reserved blocks still
 		// forward; add a range here if one ever shows up on the LAN.
-		if ip, ok := ptrIPFromArpa(q.Name); ok && (!ip.IsGlobalUnicast() || ip.IsPrivate()) {
+		if ip, ok := ptrIPFromArpa(q.Name); ok && (!ip.IsGlobalUnicast() || ip.IsPrivate() || blocklist.IsCGNAT(ip)) {
 			resp.Rcode = dns.RcodeNameError
 			return resp, false
 		}
@@ -1937,34 +1968,54 @@ func (s *Server) Start() error {
 	dh := s.Handler()
 	doch := newHTTPServer(s.cfg.DoHAddr, dh)
 
-	udpH := dns.NewServeMux()
-	udpH.Handle(".", s)
-	udp, tcp := newClassicServers(s.cfg.DNSAddr, udpH)
-
 	s.lifeMu.Lock()
 	s.doch = doch
-	s.udp = udp
-	s.tcp = tcp
 	s.lifeMu.Unlock()
 
-	errCh := make(chan error, 2)
-	go func() { errCh <- udp.ListenAndServe() }()
-	go func() { errCh <- tcp.ListenAndServe() }()
+	// Bind classic DNS explicitly so the TCP listener can carry an
+	// accept-level cap; miekg otherwise spawns a goroutine per connection
+	// with no ceiling. UDP is already bounded by the inflight semaphore.
+	if s.cfg.DNSAddr != "" {
+		udpH := dns.NewServeMux()
+		udpH.Handle(".", s)
+		udp, tcp := newClassicServers(s.cfg.DNSAddr, udpH)
+		ul, err := net.ListenPacket("udp", s.cfg.DNSAddr)
+		if err != nil {
+			return err
+		}
+		tl, err := net.Listen("tcp", s.cfg.DNSAddr)
+		if err != nil {
+			_ = ul.Close()
+			return err
+		}
+		udp.PacketConn = ul
+		tcp.Listener = limitConns(tl, maxTCPConnections)
+		s.lifeMu.Lock()
+		s.udp = udp
+		s.tcp = tcp
+		s.lifeMu.Unlock()
 
-	// give UDP/TCP a moment; any immediate error is fatal. Close the sibling
-	// listener: otherwise a half-dead Start orphans a bound socket and the
-	// next Start fails with EADDRINUSE on a port nobody serves.
-	select {
-	case err := <-errCh:
-		_ = udp.Shutdown()
-		_ = tcp.Shutdown()
-		return err
-	case <-time.After(50 * time.Millisecond):
+		errCh := make(chan error, 2)
+		go func() { errCh <- udp.ActivateAndServe() }()
+		go func() { errCh <- tcp.ActivateAndServe() }()
+
+		// give UDP/TCP a moment; any immediate error is fatal. Close the
+		// sibling listener: otherwise a half-dead Start orphans a bound
+		// socket and the next Start fails with EADDRINUSE on a port nobody
+		// serves.
+		select {
+		case err := <-errCh:
+			_ = udp.Shutdown()
+			_ = tcp.Shutdown()
+			return err
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 
 	// Optional plain-HTTP DoH listener (also toggled at runtime by the
 	// controller via the management API). Start with whatever config says.
 	if err := s.SetDoHHTTPAddr(s.cfg.DoHHTTPAddr); err != nil {
+		s.Shutdown()
 		return err
 	}
 
@@ -1980,14 +2031,27 @@ func (s *Server) Start() error {
 			if err != nil {
 				return fmt.Errorf("blipd: doh listen: %w", err)
 			}
-			return doch.ServeTLS(ln, "", "")
+			return doch.ServeTLS(limitConns(ln, maxDoHConnections), "", "")
 		}
 		if s.cfg.CertFile != "" && s.cfg.KeyFile != "" {
-			return doch.ListenAndServeTLS(s.cfg.CertFile, s.cfg.KeyFile)
+			pair, err := tls.LoadX509KeyPair(s.cfg.CertFile, s.cfg.KeyFile)
+			if err != nil {
+				return fmt.Errorf("blipd: load DoH cert: %w", err)
+			}
+			doch.TLSConfig = TLSConfigFor(&pair)
+			ln, err := net.Listen("tcp", s.cfg.DoHAddr)
+			if err != nil {
+				return fmt.Errorf("blipd: doh listen: %w", err)
+			}
+			return doch.ServeTLS(limitConns(ln, maxDoHConnections), "", "")
 		}
 		return fmt.Errorf("blipd: doh_tls enabled but no certificate configured (set cert_file/key_file or tls_dir)")
 	}
-	return doch.ListenAndServe()
+	ln, err := net.Listen("tcp", s.cfg.DoHAddr)
+	if err != nil {
+		return fmt.Errorf("blipd: doh listen: %w", err)
+	}
+	return doch.Serve(limitConns(ln, maxDoHConnections))
 }
 
 // SetDoHHTTPAddr toggles the optional plain-HTTP DoH listener. An empty addr
@@ -2009,6 +2073,9 @@ func (s *Server) SetDoHHTTPAddr(addr string) error {
 		}
 		return fmt.Errorf("doh http addr %q: %w", addr, err)
 	}
+	if !s.cfg.OpenRecursion && len(s.AllowedNetworks()) == 0 && !isLoopbackBind(addr) {
+		return fmt.Errorf("refusing plain-HTTP DoH on non-loopback %s with open recursion: set allowed_networks or open_recursion: true", addr)
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("doh http listen %s: %w", addr, err)
@@ -2022,7 +2089,7 @@ func (s *Server) SetDoHHTTPAddr(addr string) error {
 		log.Printf("blipd: WARNING plain-HTTP DoH on non-loopback %s exposes DNS queries in cleartext; use only on a trusted LAN or with explicit insecure ack", addr)
 	}
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(limitConns(ln, maxDoHConnections)); err != nil && err != http.ErrServerClosed {
 			log.Printf("blipd: doh http listener %s: %v", addr, err)
 		}
 	}()
@@ -2180,6 +2247,9 @@ func (s *Server) Shutdown() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = doch.Shutdown(ctx)
+		}
+		if s.cache != nil {
+			s.cache.Stop()
 		}
 	})
 }

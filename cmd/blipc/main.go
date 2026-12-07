@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -260,15 +261,24 @@ func main() {
 	}
 	// Effective dashboard scheme is needed for the first-run setup URL.
 	dashboardTLS := effectiveDashboardTLS(cfg)
-	// First-run bootstrap: no admin exists yet. AdGuard-style: whoever opens
-	// this one-time setup page first claims the controller. The daemon is
-	// normally started manually via systemd after installation, so keep the
-	// first boot on a trusted network or behind HTTPS. An embedder can still
-	// pass a setup token to NewServerWithConfig to require one.
-	if cfg.Username == "" || authPass == "" || !controller.NewAuth(cfg.Username, authPass).Configured() {
+	// First-run bootstrap: no admin exists yet. Generate a 0600 one-time
+	// token beside the config so remote/behind-proxy setup works without
+	// turning the first visitor into the administrator. A direct loopback
+	// peer may still use /setup without the token.
+	authConfigured := cfg.Username != "" && authPass != "" && controller.NewAuth(cfg.Username, authPass).Configured()
+	setupToken := strings.TrimSpace(os.Getenv("BLIPC_SETUP_TOKEN"))
+	if !authConfigured {
+		if setupToken == "" {
+			if tok, path, err := controller.EnsureSetupToken(*cfgPath); err == nil {
+				setupToken = tok
+				log.Printf("blipc: first-run setup token written to %s (0600); append #token=<contents> to /setup for remote setup", path)
+			} else {
+				log.Printf("blipc: first-run setup token unavailable (%v); setup is loopback-only", err)
+			}
+		}
 		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], cfg.Listen)
 	}
-	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
+	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, setupToken)
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped
 	// cross-site posts). Explicit `strict_csrf: false` restores the legacy
 	// compat mode for API clients that omit Origin/Sec-Fetch-Site.

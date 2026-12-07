@@ -34,6 +34,9 @@ const (
 	maxAPIKeyFails       = 5
 	apiKeyLockWindow     = 5 * time.Minute
 	maxAPIKeyFailEntries = 10000
+	// bcryptCost is above DefaultCost (10): a leaked password hash should be
+	// expensive to crack offline, not just rate-limited online.
+	bcryptCost = 12
 )
 
 var (
@@ -135,7 +138,7 @@ func bcryptHashFor(password string) ([]byte, error) {
 		}
 		return []byte(password), nil
 	}
-	return bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	return bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 }
 
 // looksLikeBcryptHash reports whether s is a bcrypt $2a/$2b/$2y hash.
@@ -173,6 +176,13 @@ func (a *Auth) Configure(username, passwordHash string) bool {
 // Login validates credentials for an authenticated-less request and, on
 // success, creates a session. It enforces a per-IP brute-force lockout.
 func (a *Auth) Login(username, password, clientIP string) (string, error) {
+	return a.LoginFrom(username, password, clientIP, isLoopbackIP(clientIP))
+}
+
+// LoginFrom is Login with an explicit loopback-exemption decision. Callers
+// behind a trusted proxy pass false even when the derived client IP is
+// loopback: otherwise a spoofed/forwarded 127.0.0.1 would skip the lockout.
+func (a *Auth) LoginFrom(username, password, clientIP string, exemptLoopback bool) (string, error) {
 	if !a.Configured() {
 		return "", errNoAuthCfg
 	}
@@ -190,9 +200,10 @@ func (a *Auth) Login(username, password, clientIP string) (string, error) {
 		a.mu.Unlock()
 		return id, nil
 	}
-	// Failed credential: loopback callers are never locked out (same-box
-	// access must survive a guessing flood).
-	if !isLoopbackIP(clientIP) {
+	// Failed credential: direct loopback callers are never locked out
+	// (same-box access must survive a guessing flood). Proxy-forwarded
+	// callers do not get this exemption.
+	if !exemptLoopback {
 		if !a.allowLogin(clientIP) {
 			return "", errLocked
 		}

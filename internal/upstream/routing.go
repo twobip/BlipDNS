@@ -95,6 +95,9 @@ func NewPoolWithBootstrap(servers []UpstreamServer, routes []UpstreamRoute, lega
 	}
 	for i := range p.servers {
 		sv := p.servers[i]
+		if strings.ContainsAny(sv.Name, "\r\n") || len(sv.Name) > 128 {
+			return nil, fmt.Errorf("upstream: invalid server name (control characters or >128 bytes)")
+		}
 		if sv.Name == "" {
 			// Persist the synthesized name: LabelFor matches on p.servers
 			// names, and a copy-local assignment left them "" (collapsing
@@ -430,7 +433,7 @@ func (p *ResolverPool) Match(qname string, client net.IP) Resolver {
 				continue
 			}
 		}
-		if best == nil || len(rt.suffix) > len(best.suffix) {
+		if best == nil || betterRoute(rt, best) {
 			best = rt
 		}
 	}
@@ -438,6 +441,24 @@ func (p *ResolverPool) Match(qname string, client net.IP) Resolver {
 		return nil
 	}
 	return p.named[best.server]
+}
+
+// betterRoute orders routes by longest qname suffix, then by longest client
+// CIDR prefix. Without the second key an equal-suffix catch-all declared first
+// shadows a more specific client route.
+func betterRoute(a, b *routeRule) bool {
+	if len(a.suffix) != len(b.suffix) {
+		return len(a.suffix) > len(b.suffix)
+	}
+	return routePrefixLen(a.network) > routePrefixLen(b.network)
+}
+
+func routePrefixLen(n *net.IPNet) int {
+	if n == nil {
+		return -1
+	}
+	ones, _ := n.Mask.Size()
+	return ones
 }
 
 // LabelFor returns a short human-readable label describing r when it is one

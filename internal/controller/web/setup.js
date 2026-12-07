@@ -6,9 +6,10 @@
   var skipBtn = document.getElementById("setup-skip");
   var nav = document.getElementById("setup-nav");
 
-  // Optional: embedders can supply #token=...; the standalone daemon uses
-  // first-claim setup and sends an empty token.
+  // The daemon writes a one-time 0600 setup token; append #token=... to
+  // /setup. Direct loopback setup without a token is also allowed.
   var setupToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") || "";
+  if (setupToken) window.history.replaceState(null, "", window.location.pathname + window.location.search);
   var step = 1;
   var accountDone = false;
   var adopted = false;
