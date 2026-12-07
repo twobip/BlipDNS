@@ -109,19 +109,28 @@ func TestTCPResponseCap(t *testing.T) {
 			t.Errorf("TCP OPT-%d answers=0 want the full TXT rrset", bufsize)
 		}
 	}
-	// UDP still caps at 1232 even with a large OPT.
+	// UDP still caps at 1232 even with a large OPT. Truncation happens once,
+	// at the transport edge (ServeDNS), so these go through the real handler.
 	srv = newBigServer(t)
-	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 4096), nil)
-	if resp.Len() > 1232 {
-		t.Errorf("UDP OPT-4096 len=%d want <=1232", resp.Len())
+	w := &stubWriter{}
+	srv.ServeDNS(w, query(true, 4096))
+	if w.wrote == nil {
+		t.Fatal("UDP OPT-4096: no reply")
+	}
+	if n := w.wrote.Len(); n > 1232 {
+		t.Errorf("UDP OPT-4096 len=%d want <=1232", n)
 	}
 	// UDP honors a small advertised buffer (audit #10): OPT 512 truncates.
 	srv = newBigServer(t)
-	resp, _ = srv.serveInner(context.Background(), net.ParseIP("10.0.0.1"), "", control.ProtoDNS, true, query(true, 512), nil)
-	if resp.Len() > 512 {
-		t.Errorf("UDP OPT-512 len=%d want <=512", resp.Len())
+	w = &stubWriter{}
+	srv.ServeDNS(w, query(true, 512))
+	if w.wrote == nil {
+		t.Fatal("UDP OPT-512: no reply")
 	}
-	if !resp.Truncated {
+	if n := w.wrote.Len(); n > 512 {
+		t.Errorf("UDP OPT-512 len=%d want <=512", n)
+	}
+	if !w.wrote.Truncated {
 		t.Errorf("UDP OPT-512 TC=0 want 1")
 	}
 }

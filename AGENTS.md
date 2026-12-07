@@ -64,6 +64,7 @@ Per-client DNS answers flow **blipc UI → controller.yaml → blipd**:
 
 ## Conventions
 - `control.Server` handlers are registered on a mux in `internal/control/server.go`; add routes there, not ad hoc.
+- A policy/blocklist entry matches the queried name **and** the names the answer carries. `rrTarget` feeds `inspectChain` with CNAME/DNAME/PTR/MX/SRV/NS/SOA/SVCB/HTTPS/NAPTR/CAA/RP targets and A/AAAA owners, so a blocked suffix cannot be reached via an alias **or a reverse lookup**. PTR is judged by its target, so a shared-hosting reverse name inside a blocked suffix returns the block action for every host on that IP — intended, and worth knowing when a blocklist is broad (`*.tracker.net`).
 - A DoH client-ID (`/dns-query/<id>`, `filter.Policy.Clients`) is self-asserted: it only selects a policy when the source IP is also inside that policy's `Networks`. An ID-only policy (no networks) never matches — scope ID policies with CIDRs. The `/dns-query/` prefix is optional in `Clients` entries.
 - `doh_san` in `blipd.yaml` lists extra DNS names/IPs the generated self-signed DoH cert must cover; a persisted pair that does not cover them is regenerated on restart. The HA VIP is added automatically (from `ha.json` at startup, and on every HA config push — the served cert is swapped live via `GetCertificate`), so `doh_san` is only for other names.
 - Controller fleet config persists through `Fleet.*` setters (they save+push) — do not mutate `fleet` fields directly; use `SetDoHDefault`/`SetRateLimitQPSDefault` for startup seeding.

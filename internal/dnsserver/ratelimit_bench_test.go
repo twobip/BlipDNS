@@ -2,6 +2,7 @@ package dnsserver
 
 import (
 	"fmt"
+	"net"
 	"testing"
 )
 
@@ -12,9 +13,9 @@ import (
 func BenchmarkAllowParallel(b *testing.B) {
 	rl := newRateLimiter()
 	rl.set(1<<20, 1<<20)
-	clients := make([]string, 4096)
+	clients := make([]rlKey, 4096)
 	for i := range clients {
-		clients[i] = fmt.Sprintf("10.0.%d.%d", (i>>8)&0xff, i&0xff)
+		clients[i] = rateLimitKey(net.ParseIP(fmt.Sprintf("10.0.%d.%d", (i>>8)&0xff, i&0xff)))
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

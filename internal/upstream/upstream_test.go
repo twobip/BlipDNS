@@ -842,3 +842,64 @@ func TestPinnedGuardrails(t *testing.T) {
 		t.Fatal("all-blocked cache must fall through and fail closed")
 	}
 }
+
+// TestPooledUDPConnRejectedAfterIPChange proves a pooled socket is not
+// reused once the upstream hostname resolves to a different address. The
+// pool is keyed by nothing, so without this check a dial made before a DNS
+// change keeps answering from the old IP until the pool is replaced.
+func TestPooledUDPConnRejectedAfterIPChange(t *testing.T) {
+	r := &UDPResolver{timeout: time.Second}
+	port := "53"
+	stale := net.ParseIP("127.0.0.1")
+	fresh := net.ParseIP("127.0.0.2")
+
+	conn, err := dialPinnedUDPWithIPs(context.Background(), port, []net.IP{stale}, time.Second)
+	if err != nil {
+		t.Fatalf("dial stale: %v", err)
+	}
+	r.conns = append(r.conns, &dns.Conn{Conn: conn})
+	defer func() {
+		for _, c := range r.conns {
+			_ = c.Close()
+		}
+	}()
+
+	got, err := r.getConnWithIPs(context.Background(), port, []net.IP{fresh})
+	if err != nil {
+		t.Fatalf("getConnWithIPs: %v", err)
+	}
+	ua, ok := got.RemoteAddr().(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("RemoteAddr type %T, want *net.UDPAddr", got.RemoteAddr())
+	}
+	if !ua.IP.Equal(fresh) {
+		t.Fatalf("reused a pooled conn aimed at %v after the upstream moved to %v", ua.IP, fresh)
+	}
+	// The rejected socket must be closed, not leaked, and the pool drained.
+	if err := conn.SetDeadline(time.Now()); err == nil {
+		t.Error("stale pooled conn was not closed")
+	}
+}
+
+// TestPooledUDPConnReusedWhenIPUnchanged is the positive half of the
+// freshness check: a socket that still points at a resolved address must be
+// handed back. Without it, "skip everything" would pass the rejection test.
+func TestPooledUDPConnReusedWhenIPUnchanged(t *testing.T) {
+	r := &UDPResolver{timeout: time.Second}
+	ip := net.ParseIP("127.0.0.1")
+	conn, err := dialPinnedUDPWithIPs(context.Background(), "53", []net.IP{ip}, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	pooled := &dns.Conn{Conn: conn}
+	r.conns = append(r.conns, pooled)
+	defer func() { _ = conn.Close() }()
+
+	got, err := r.getConnWithIPs(context.Background(), "53", []net.IP{ip})
+	if err != nil {
+		t.Fatalf("getConnWithIPs: %v", err)
+	}
+	if got != pooled {
+		t.Fatal("a pooled conn aimed at the resolved address was not reused")
+	}
+}

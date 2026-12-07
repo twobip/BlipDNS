@@ -42,7 +42,23 @@ const rlIdleEvict = 60 * time.Second
 
 type rlShard struct {
 	mu      sync.Mutex
-	buckets map[string]*tokenBucket
+	buckets map[rlKey]*tokenBucket
+}
+
+// rlKey is a comparable, allocation-free bucket key: the masked client
+// address bytes plus their length (4 = IPv4, 16 = IPv6 masked to /64, 0 =
+// none). Building a string key cost one allocation per query whenever the
+// limiter was enabled, which is the stock default.
+type rlKey struct {
+	b [16]byte
+	n uint8
+}
+
+func (k rlKey) String() string {
+	if k.n == 0 {
+		return ""
+	}
+	return net.IP(k.b[:k.n]).String()
 }
 
 // rateLimiter enforces a per-client QPS limit. A qps of 0 disables limiting.
@@ -65,7 +81,7 @@ type rateLimiter struct {
 func newRateLimiter() *rateLimiter {
 	rl := &rateLimiter{}
 	for i := range rl.shards {
-		rl.shards[i].buckets = make(map[string]*tokenBucket)
+		rl.shards[i].buckets = make(map[rlKey]*tokenBucket)
 	}
 	return rl
 }
@@ -84,9 +100,9 @@ func (rl *rateLimiter) set(qps int, burst int) {
 			burst = 1
 		}
 	}
-	fresh := make([]map[string]*tokenBucket, rlShards)
+	fresh := make([]map[rlKey]*tokenBucket, rlShards)
 	for i := range fresh {
-		fresh[i] = make(map[string]*tokenBucket)
+		fresh[i] = make(map[rlKey]*tokenBucket)
 	}
 	for i := range rl.shards {
 		sh := &rl.shards[i]
@@ -104,20 +120,19 @@ func (rl *rateLimiter) qps() int {
 	return int(rl.qpsVal.Load())
 }
 
-func rlShardFor(client string) int {
-	// Inline zero-alloc FNV-1a over the key bytes: avoids the fnv.New32a heap
-	// object plus the string->[]byte copy that cost 2 allocs per query.
+func rlShardFor(k rlKey) int {
+	// Inline zero-alloc FNV-1a over the key bytes.
 	h := uint32(2166136261)
-	for i := 0; i < len(client); i++ {
-		h ^= uint32(client[i])
+	for i := 0; i < int(k.n); i++ {
+		h ^= uint32(k.b[i])
 		h *= 16777619
 	}
 	return int(h & (rlShards - 1))
 }
 
 // allow reports whether a query from client may proceed, refilling its bucket.
-func (rl *rateLimiter) allow(client string) bool {
-	if client == "" || rl.off.Load() {
+func (rl *rateLimiter) allow(k rlKey) bool {
+	if k.n == 0 || rl.off.Load() {
 		return true // disabled (atomic fast path: no lock when unlimited)
 	}
 	qps := float64(rl.qpsVal.Load())
@@ -125,10 +140,10 @@ func (rl *rateLimiter) allow(client string) bool {
 	if qps <= 0 {
 		return true // set() flipped it between the load and here
 	}
-	sh := &rl.shards[rlShardFor(client)]
+	sh := &rl.shards[rlShardFor(k)]
 	sh.mu.Lock()
 	now := time.Now()
-	b, ok := sh.buckets[client]
+	b, ok := sh.buckets[k]
 	if !ok {
 		// Bound tracked clients. When saturated, evict the oldest entry if
 		// it has been idle long enough; otherwise fail closed (deny) rather
@@ -141,7 +156,7 @@ func (rl *rateLimiter) allow(client string) bool {
 			// new IP is O(1024) under the shard lock, i.e. CPU amplification
 			// during exactly the flood the limiter should be stopping.
 			const maxEvictProbes = 32
-			var victim string
+			var victim rlKey
 			var oldest time.Time
 			first := true
 			probed := 0
@@ -160,7 +175,7 @@ func (rl *rateLimiter) allow(client string) bool {
 			delete(sh.buckets, victim)
 		}
 		b = &tokenBucket{tokens: float64(burst), last: now}
-		sh.buckets[client] = b
+		sh.buckets[k] = b
 	}
 	elapsed := now.Sub(b.last).Seconds()
 	b.last = now
@@ -195,7 +210,7 @@ func (rl *rateLimiter) refusals(n int) []control.ClientRefusals {
 		sh.mu.Lock()
 		for k, b := range sh.buckets {
 			if b.refused > 0 {
-				out = append(out, control.ClientRefusals{Client: k, Refused: b.refused})
+				out = append(out, control.ClientRefusals{Client: k.String(), Refused: b.refused})
 			}
 		}
 		sh.mu.Unlock()
@@ -218,21 +233,24 @@ func (rl *rateLimiter) refusals(n int) []control.ClientRefusals {
 // bucketing coarser than /64 would throttle unrelated customers sharing a
 // prefix). Callers must keep the full IP for policy lookup; only the bucket
 // key is masked.
-func rateLimitKey(ip net.IP) string {
+func rateLimitKey(ip net.IP) rlKey {
 	if ip == nil {
-		return ""
+		return rlKey{}
 	}
+	var k rlKey
 	if ip4 := ip.To4(); ip4 != nil {
-		return ip4.String()
+		copy(k.b[:4], ip4)
+		k.n = 4
+		return k
 	}
 	ip16 := ip.To16()
 	if ip16 == nil {
-		return ip.String()
+		// Not a valid address: no bucket (never a shared "<nil>" bucket).
+		return rlKey{}
 	}
-	masked := make(net.IP, net.IPv6len)
-	copy(masked, ip16)
-	for i := 8; i < net.IPv6len; i++ {
-		masked[i] = 0
-	}
-	return masked.String()
+	// Mask to /64 so one host cannot mint 2^64 buckets; bytes 8..15 stay
+	// zero, which is what the rendered key used to contain.
+	copy(k.b[:8], ip16[:8])
+	k.n = 16
+	return k
 }

@@ -234,10 +234,33 @@ func New(cfg Config) (*Server, error) {
 	ctrl.SetClientGroupController(s)
 	// Keepalived/VRRP is wired by cmd/blipd after the server is constructed,
 	// because the manager belongs to the host rather than the DNS query path.
-	// Seed the rate limit from config (controller can override later).
-	if cfg.RateLimitQPS > 0 {
-		_ = s.SetRateLimit(cfg.RateLimitQPS, cfg.RateLimitBurst)
+	// Seed the rate limit from config (controller can override later). Seed
+	// unconditionally: an explicit rate_limit_qps: 0 must reach the lock-free
+	// fast path at construction, not only after the first controller push.
+	// Out-of-range values are clamped with a warning rather than refused:
+	// config already rejects negatives, and turning a too-large typo into a
+	// bootloop on upgrade is worse than running at the ceiling. This is the
+	// config path only; a controller push (SetRateLimit) still rejects such a
+	// value, because a bad push should be reported to the operator, not
+	// silently narrowed. Note the clamp keeps limiting on: before this, an
+	// over-large value failed SetRateLimit, the error was dropped, and the
+	// limiter stayed disabled (unlimited) despite the file asking for a cap.
+	qps, burst := cfg.RateLimitQPS, cfg.RateLimitBurst
+	if qps > maxRateLimitQPS {
+		log.Printf("blipd: rate_limit_qps %d exceeds max %d; clamping", qps, maxRateLimitQPS)
+		qps = maxRateLimitQPS
 	}
+	// Clamp burst unconditionally: SetRateLimit rejects an oversized burst and
+	// New drops that error, which would leave the limiter's off mirror false
+	// for a qps: 0 config (every query then takes the slow path). Only the
+	// warning is gated, because a burst means nothing while limiting is off.
+	if burst > maxRateLimitBurst {
+		if qps > 0 {
+			log.Printf("blipd: rate_limit_burst %d exceeds max %d; clamping", burst, maxRateLimitBurst)
+		}
+		burst = maxRateLimitBurst
+	}
+	_ = s.SetRateLimit(qps, burst)
 	return s, nil
 }
 
@@ -702,6 +725,15 @@ func (s *Server) serve(ctx context.Context, clientIP net.IP, clientID, proto str
 	trace := s.newSlowTrace()
 	start := time.Now()
 	resp, _ := s.serveInner(ctx, clientIP, clientID, proto, isUDP, req, trace)
+	// Truncation lives at the transport edge; a classic caller of serve()
+	// (tests, future callers) still gets the documented cap. DoH is exempt
+	// and is the only production caller, so this costs nothing on the wire
+	// path.
+	if proto != control.ProtoDoH && resp != nil {
+		if c := responseCap(req, isUDP); resp.Len() > c {
+			resp.Truncate(c)
+		}
+	}
 	s.logSlowQuery(start, trace, clientIP, clientID, proto, req, resp)
 	return resp
 }
@@ -764,6 +796,11 @@ func rrTarget(rr dns.RR) (string, bool) {
 		return v.Target, v.Target != ""
 	case *dns.DNAME:
 		return v.Target, v.Target != ""
+	case *dns.PTR:
+		// A reverse lookup's target is the only place a blocklisted name can
+		// appear: the arpa owner never matches a domain list, so without this
+		// case a PTR pointing at a blocked host is served (and cached).
+		return v.Ptr, v.Ptr != ""
 	case *dns.A, *dns.AAAA:
 		name := rr.Header().Name
 		return name, name != ""
@@ -825,6 +862,14 @@ func inspectChain(m *dns.Msg, classify func(string) (bool, filter.BlockAction, s
 		return false, "", "", "", false
 	}
 	checked := 0
+	// Answers carry the same owner on every RR: a multi-A answer names the
+	// qname N times, and a CNAME chain repeats each hop's target. classify is
+	// a pure function of the target within one walk, so a repeated name is
+	// skipped instead of re-running the whole policy + blocklist lookup per
+	// record. Only the immediately preceding target is memoized; a different
+	// name later in the message is classified again. A repeat can only be an
+	// unblocked name: a blocked one stops the walk on its first occurrence.
+	var lastT string
 	// visit classifies one RR's carried name; true stops the walk.
 	visit := func(rr dns.RR) bool {
 		if rr == nil || rr.Header() == nil {
@@ -834,11 +879,17 @@ func inspectChain(m *dns.Msg, classify func(string) (bool, filter.BlockAction, s
 		if !ok {
 			return false
 		}
+		// Count every RR, not every classification: maxChainInspect bounds the
+		// walk length, so repeating one target must not evade the bound.
 		checked++
 		if checked > maxChainInspect {
 			blocked = true
 			return true
 		}
+		if t == lastT {
+			return false
+		}
+		lastT = t
 		if ok, a, s, l := classify(t); ok {
 			blocked, target, act, src, lg = true, strings.TrimSuffix(t, "."), a, s, l
 			return true
@@ -1013,8 +1064,10 @@ func (s *Server) classifyName(clientIP net.IP, clientID, target string) (bool, f
 	return false, "", "", false
 }
 
-// isLocalBlocked reports whether a local-record response contains a blocked
-// CNAME/DNAME target or a blocked A/AAAA owner.
+// isLocalBlocked reports whether a local-record response carries a blocked
+// name. The verdict comes from rrTarget, so it covers every name-bearing type
+// that function understands: CNAME/DNAME/PTR/MX/SRV/NS/SOA/SVCB/HTTPS/NAPTR/
+// CAA/RP targets plus A/AAAA owners.
 func (s *Server) isLocalBlocked(m *dns.Msg, clientIP net.IP, clientID string) bool {
 	if m == nil {
 		return false
@@ -1163,6 +1216,10 @@ func normalizeResponseOPT(out, req *dns.Msg, do bool) {
 // answering REFUSED/SERVFAIL to a forged source makes blipd a reflector.
 // Only the pre-routing sheds (nil source, ACL, rate limit) set it; policy
 // blocks and upstream errors still reply (TCP/DoH always reply).
+//
+// The returned message is NOT truncated: path-MTU capping happens once, at
+// the transport edge (ServeDNS), so a classic query pays one length walk
+// instead of two. A future direct caller must cap it (see serve()).
 func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, proto string, isUDP bool, req *dns.Msg, tr *queryTrace) (*dns.Msg, bool) {
 	start := time.Now()
 	// Slow-query tracing is opt-in: tr is nil unless slow_query_ms is set, so
@@ -1315,9 +1372,18 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		anyResp.Rcode = dns.RcodeRefused
 		return anyResp, false
 	}
-	resp := new(dns.Msg)
-	resp.SetReply(req)
-	resp.RecursionAvailable = true // locally-built replies must carry RA like relayed ones
+	// Locally-built replies are only needed on the block/error paths below;
+	// a served answer (cache or upstream) returns its own message. Building
+	// this eagerly cost two allocations on every successful query.
+	var resp *dns.Msg
+	reply := func() *dns.Msg {
+		if resp == nil {
+			resp = new(dns.Msg)
+			resp.SetReply(req)
+			resp.RecursionAvailable = true // locally-built replies must carry RA like relayed ones
+		}
+		return resp
+	}
 	// Normalize once (ASCII fast path, no alloc when already lowercase) and
 	// reuse for blocklist, filter Check and cache key — the old path lowercased
 	// 3-4x per query.
@@ -1341,23 +1407,25 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(domain) && !allowed {
 		s.cnt.AddBlocked()
 		c := renderClient()
-		s.notifyBlock(req, resp, c, domain, "global", proto, start)
+		r := reply()
+		s.notifyBlock(req, r, c, domain, "global", proto, start)
 		if doLog && s.logfn != nil {
 			s.logfn(c, domain)
 		}
-		applyBlockAction(resp, q, s.cfg.BlockAction)
-		return resp, false
+		applyBlockAction(r, q, s.cfg.BlockAction)
+		return r, false
 	}
 
 	if blocked {
 		s.cnt.AddBlocked()
 		c := renderClient()
-		s.notifyBlock(req, resp, c, domain, source, proto, start)
+		r := reply()
+		s.notifyBlock(req, r, c, domain, source, proto, start)
 		if doLog && s.logfn != nil {
 			s.logfn(c, domain)
 		}
-		applyBlockAction(resp, q, action)
-		return resp, false
+		applyBlockAction(r, q, action)
+		return r, false
 	}
 
 	if doLog && s.logfn != nil {
@@ -1422,9 +1490,10 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 			} else {
 				// Lookup claimed a hit but handed back nil: SERVFAIL rather
 				// than a nil Msg (ServeDNS would panic on WriteMsg(nil)).
-				resp.Rcode = dns.RcodeServerFailure
-				resp.AuthenticatedData = false
-				return resp, false
+				r := reply()
+				r.Rcode = dns.RcodeServerFailure
+				r.AuthenticatedData = false
+				return r, false
 			}
 			return out, false
 		}
@@ -1442,8 +1511,9 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		// ponytail: shared 100.64/10 (CGNAT) and reserved blocks still
 		// forward; add a range here if one ever shows up on the LAN.
 		if ip, ok := ptrIPFromArpa(q.Name); ok && (!ip.IsGlobalUnicast() || ip.IsPrivate()) {
-			resp.Rcode = dns.RcodeNameError
-			return resp, false
+			r := reply()
+			r.Rcode = dns.RcodeNameError
+			return r, false
 		}
 	}
 	if upstreamOverride != "" && !matchedRoute {
@@ -1452,15 +1522,17 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		if err != nil {
 			s.cnt.AddUpErr()
 			s.notifyUpstreamError(renderClient(), domain, "invalid upstream override "+strconv.Quote(upstreamOverride)+": "+err.Error())
-			resp.Rcode = dns.RcodeServerFailure
-			return resp, false
+			r := reply()
+			r.Rcode = dns.RcodeServerFailure
+			return r, false
 		}
 	}
 	if resolver == nil {
 		s.cnt.AddUpErr()
 		s.notifyUpstreamError(renderClient(), domain, "no upstream configured")
-		resp.Rcode = dns.RcodeServerFailure
-		return resp, false
+		r := reply()
+		r.Rcode = dns.RcodeServerFailure
+		return r, false
 	}
 	upstreamLabel := upstreamLabelWithPool(pool, resolver, matchedRoute, upstreamOverride)
 
@@ -1493,17 +1565,17 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		return s.classifyName(clientIP, clientID, target)
 	}
 	// Fetch-scoped timeout: a stalled upstream with a large TimeoutSec must
-	// not park goroutines/FDs indefinitely. Scoped here (not per query) so
-	// early refusals (blocks, local answers) skip it; the lookup path arms
-	// it once for both cache hits and coalesced-miss waiters. 10s sits
-	// above the pool's 8s failover budget, so classic-DNS timing is
+	// not park goroutines/FDs indefinitely. Armed only on a cache miss (see
+	// the lookup below): a hit must not pay a timer and four allocations.
+	// 10s sits above the pool's 8s failover budget, so classic-DNS timing is
 	// unchanged; DoH previously had no outer bound and now has 10s.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	fctx, fcancel := context.WithTimeout(ctx, 10*time.Second)
-	defer fcancel()
-	fetch := func() (*dns.Msg, error) {
+	// fctx is set only when a fetch runs, so the error path below (reachable
+	// only after a fetch) is the only reader.
+	var fctx context.Context
+	fetch := func(fctx context.Context) (*dns.Msg, error) {
 		// Per-upstream TXID: the client chose req.Id (attacker-known for
 		// their own queries). Plaintext UDP copies and re-randomizes so
 		// off-path spoofers cannot use the known ID; encrypted transports
@@ -1573,13 +1645,23 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		return m, nil
 	}
 	resolveStart := time.Now()
-	out, cached, err := func() (*dns.Msg, bool, error) {
+	// Get first so a hit never arms the timeout nor pays DoHit's own probe.
+	var out *dns.Msg
+	var cached bool
+	var err error
+	if s.cache != nil {
+		out, cached = s.cache.Get(key)
+	}
+	if out == nil {
+		var fcancel context.CancelFunc
+		fctx, fcancel = context.WithTimeout(ctx, 10*time.Second)
+		defer fcancel()
 		if s.cache == nil {
-			m, ferr := fetch()
-			return m, false, ferr
+			out, err = fetch(fctx)
+		} else {
+			out, cached, err = s.cache.DoHit(fctx, key, func() (*dns.Msg, error) { return fetch(fctx) })
 		}
-		return s.cache.DoHit(fctx, key, fetch)
-	}()
+	}
 	if tr != nil {
 		tr.cached, tr.upstream, tr.resolveUs = cached, upstreamLabel, time.Since(resolveStart).Microseconds()
 	}
@@ -1606,16 +1688,18 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		// Caller went away (DoH disconnect, coalesced waiter gave up): not
 		// an upstream failure — SERVFAIL the (gone) caller without counting
 		// or reporting it. Mirrors upstream.isCallerCancel at the pool.
-		if errors.Is(err, context.Canceled) || errors.Is(fctx.Err(), context.Canceled) {
-			resp.Rcode = dns.RcodeServerFailure
-			resp.AuthenticatedData = false
-			return resp, false
+		if errors.Is(err, context.Canceled) || (fctx != nil && errors.Is(fctx.Err(), context.Canceled)) {
+			r := reply()
+			r.Rcode = dns.RcodeServerFailure
+			r.AuthenticatedData = false
+			return r, false
 		}
 		s.cnt.AddUpErr()
 		s.notifyUpstreamError(renderClient(), domain, upstreamErrText(upstreamLabel, err))
-		resp.Rcode = dns.RcodeServerFailure
-		resp.AuthenticatedData = false
-		return resp, false
+		r := reply()
+		r.Rcode = dns.RcodeServerFailure
+		r.AuthenticatedData = false
+		return r, false
 	}
 	// Re-inspect the chain under *this* client's policy, always. Two reasons:
 	// a cached entry may predate a policy/blocklist change, and a coalesced
@@ -1658,9 +1742,10 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		return blockedResp, false
 	}
 	if out == nil {
-		resp.Rcode = dns.RcodeServerFailure
-		resp.AuthenticatedData = false
-		return resp, false
+		r := reply()
+		r.Rcode = dns.RcodeServerFailure
+		r.AuthenticatedData = false
+		return r, false
 	}
 	out.Id = req.Id
 	out.Question = req.Question
@@ -1677,16 +1762,9 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// The upstream may echo an OPT/DO added solely to force validation; align
 	// the response with what this client actually sent.
 	normalizeResponseOPT(out, req, do)
-	// Path-MTU safety: truncate large responses so they fit without IP
-	// fragmentation (see responseCap); the client retries over TCP (TC bit)
-	// or with a larger OPT buffer. DoH rides HTTPS framing, so its answers
-	// are never truncated (a spurious TC bit would only force a useless
-	// retry).
-	if proto != control.ProtoDoH {
-		if cap := responseCap(req, isUDP); out.Len() > cap {
-			out.Truncate(cap)
-		}
-	}
+	// Path-MTU safety is enforced once, at the transport edge (ServeDNS),
+	// so a classic query does not walk every RR twice to size the reply.
+	// DoH rides HTTPS framing and is never truncated.
 
 	// Notify pass event for query log (with full answer records + qtype so
 	// non-address answers like TXT/CNAME/MX are preserved, not just A/AAAA).

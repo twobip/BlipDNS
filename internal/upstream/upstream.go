@@ -56,7 +56,11 @@ type UDPResolver struct {
 }
 
 // udpPoolSize bounds reused sockets per upstream (LIFO stack, no channel).
-const udpPoolSize = 4
+// It only sizes the idle set: once concurrent fetches to one upstream exceed
+// it, every returned socket is closed and the next query dials again. Set to
+// the per-label upstream-fetch budget (64, see cache.maxInflightUpstream) so
+// a burst finds a socket instead of paying socket+connect+close per query.
+const udpPoolSize = 64
 
 // NewUDP creates a UDP/TCP upstream resolver for addr (host:port) with the
 // given timeout (0 = 5 second default).
@@ -97,20 +101,49 @@ func (r *UDPResolver) pinned(ctx context.Context) (string, []net.IP, error) {
 
 func (r *UDPResolver) getConnWithIPs(ctx context.Context, port string, ips []net.IP) (*dns.Conn, error) {
 	r.mu.Lock()
-	n := len(r.conns)
-	if n > 0 {
+	// Pop the idle sockets that still point at one of the addresses this
+	// query resolved. A pooled socket is pinned to the address it dialed and
+	// the pool has no idle expiry, so after a hostname change or a failover
+	// an unchecked pop would keep querying the old server indefinitely.
+	var stale []*dns.Conn
+	var reuse *dns.Conn
+	for len(r.conns) > 0 {
+		n := len(r.conns)
 		c := r.conns[n-1]
 		r.conns = r.conns[:n-1]
-		r.mu.Unlock()
-		return c, nil
+		if connTargets(c, ips) {
+			reuse = c
+			break
+		}
+		stale = append(stale, c)
 	}
 	r.mu.Unlock()
+	for _, c := range stale {
+		_ = c.Close()
+	}
+	if reuse != nil {
+		return reuse, nil
+	}
 	// Dial outside the lock so concurrent queries dial in parallel.
 	conn, err := dialPinnedUDPWithIPs(ctx, port, ips, r.timeout)
 	if err != nil {
 		return nil, err
 	}
 	return &dns.Conn{Conn: conn}, nil
+}
+
+// connTargets reports whether c is connected to one of ips.
+func connTargets(c *dns.Conn, ips []net.IP) bool {
+	ua, ok := c.RemoteAddr().(*net.UDPAddr)
+	if !ok {
+		return false
+	}
+	for _, ip := range ips {
+		if ua.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *UDPResolver) putConn(c *dns.Conn) {
@@ -206,8 +239,11 @@ type TLSResolver struct {
 	conns   []*dns.Conn // idle TLS conns, LIFO
 }
 
-// tlsPoolSize bounds concurrent DoT connections per upstream.
-const tlsPoolSize = 4
+// tlsPoolSize bounds idle DoT connections per upstream. Each holds a TLS
+// record buffer, so this stays well below the UDP pool: 16 covers a burst
+// without pinning 64 handshaked sockets per upstream. Raise it only if
+// CloseIdleConnections/dial churn shows up in a profile.
+const tlsPoolSize = 16
 
 // NewTLS creates a DoT upstream resolver for addr (host:port) with the given
 // timeout (0 = 5 second default). TLS is verified against the system roots
