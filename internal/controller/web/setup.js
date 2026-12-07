@@ -22,7 +22,10 @@
   var initialBind = {
     host: isLoopbackHost ? "127.0.0.1" : (isIPLiteral ? arrivalHost : "0.0.0.0"),
     // A proxy hostname/port is the frontend, not the backend blipc binds.
-    port: (!isLoopbackHost && !isIPLiteral) ? "8500" : arrivalPort
+    // Never prefill 80/443: blipc runs unprivileged and cannot bind them.
+    port: (!isLoopbackHost && !isIPLiteral)
+      ? "8500"
+      : ((arrivalPort === "443" || arrivalPort === "80") ? "8500" : arrivalPort)
   };
 
   function $(id) { return document.getElementById(id); }

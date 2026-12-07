@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,5 +95,28 @@ func TestSetupURLHost(t *testing.T) {
 	}
 	if got := setupURLHost(":8500"); strings.Contains(got, "0.0.0.0") || !strings.HasSuffix(got, ":8500") {
 		t.Fatalf("empty host = %q, want a usable host:8500", got)
+	}
+}
+
+func TestSetupURLHostForTLS(t *testing.T) {
+	// Explicit binds are kept: the URL must point at the listener, not a
+	// hostname that may resolve elsewhere.
+	if got := setupURLHostForTLS("127.0.0.1:8500", true); got != "127.0.0.1:8500" {
+		t.Fatalf("explicit loopback = %q", got)
+	}
+	if got := setupURLHostForTLS("192.168.30.5:8500", true); got != "192.168.30.5:8500" {
+		t.Fatalf("explicit lan = %q", got)
+	}
+	// A wildcard uses the cert-covered hostname.
+	hn, err := os.Hostname()
+	if err != nil || hn == "" {
+		t.Skip("no hostname")
+	}
+	if got := setupURLHostForTLS("0.0.0.0:8500", true); got != net.JoinHostPort(hn, "8500") {
+		t.Fatalf("wildcard tls = %q, want hostname URL", got)
+	}
+	// Without TLS the hostname preference does not apply.
+	if got := setupURLHostForTLS("0.0.0.0:8500", false); strings.Contains(got, "0.0.0.0") {
+		t.Fatalf("wildcard without TLS = %q", got)
 	}
 }

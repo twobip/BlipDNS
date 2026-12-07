@@ -266,19 +266,10 @@ func main() {
 	// the wizard asks for the permanent bind and saves it for the next boot.
 	authConfigured := cfg.Username != "" && authPass != "" && controller.NewAuth(cfg.Username, authPass).Configured()
 	if !authConfigured {
-		setupHost := setupURLHost(cfg.Listen)
-		if dashboardTLS {
-			// The generated cert covers the machine hostname and localhost, not
-			// arbitrary private LAN IPs; prefer the hostname URL for first run.
-			if hn, err := os.Hostname(); err == nil && hn != "" {
-				if _, port, perr := net.SplitHostPort(cfg.Listen); perr == nil {
-					setupHost = net.JoinHostPort(hn, port)
-				}
-			}
-		}
+		setupHost := setupURLHostForTLS(cfg.Listen, dashboardTLS)
 		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], setupHost)
 		if ipHost := setupURLHost(cfg.Listen); ipHost != setupHost {
-			log.Printf("blipc: if the hostname does not resolve, use https://%s/setup (the self-signed cert may not cover that IP; add it to tls_san)", ipHost)
+			log.Printf("blipc: if the hostname does not resolve, use https://%s/setup (add that host to your certificate, or to tls_san for the generated cert)", ipHost)
 		}
 		if !isLoopbackListen(cfg.Listen) {
 			log.Printf("blipc: WARNING first-run setup is reachable on %s: anyone who can reach it can claim the controller. Claim it now, or bind 127.0.0.1 until setup.", cfg.Listen)
@@ -491,6 +482,24 @@ func setupURLHost(listen string) string {
 		}
 	}
 	return net.JoinHostPort("localhost", port)
+}
+
+// setupURLHostForTLS prefers the machine hostname when the listener is a
+// wildcard: the generated cert covers the hostname, not arbitrary private
+// LAN IPs. An explicit bind is kept as-is so the URL points at that listener.
+func setupURLHostForTLS(listen string, tlsOn bool) string {
+	hostOnly := setupURLHost(listen)
+	if !tlsOn {
+		return hostOnly
+	}
+	h, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil || (h != "" && h != "0.0.0.0" && h != "::") {
+		return hostOnly
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" {
+		return net.JoinHostPort(hn, port)
+	}
+	return hostOnly
 }
 
 func isLoopbackListen(addr string) bool {
