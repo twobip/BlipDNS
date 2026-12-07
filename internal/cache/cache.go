@@ -410,6 +410,10 @@ func (c *Cache) Get(k Key) (*dns.Msg, bool) {
 				goto copySnap
 			}
 			delete(c.items, k)
+			c.bytes -= e2.size
+			if c.bytes < 0 {
+				c.bytes = 0
+			}
 			if e2.elem != nil {
 				c.lru.Remove(e2.elem)
 			}

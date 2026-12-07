@@ -519,6 +519,10 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := clientIPFromReq(r, s.trustedProxies)
+	if clientIP == nil {
+		http.Error(w, "client address unavailable; trusted proxy must send X-Forwarded-For", http.StatusBadRequest)
+		return
+	}
 	clientID := clientIDFromPath(r.URL.Path)
 	if clientID == "" {
 		// Cloudflare Worker edge cache normalizes /dns-query/<id> to the
@@ -2010,6 +2014,8 @@ func (s *Server) Start() error {
 			return err
 		case <-time.After(50 * time.Millisecond):
 		}
+	} else {
+		log.Printf("blipd: classic DNS disabled (dns_addr is empty); serving DoH only")
 	}
 
 	// Optional plain-HTTP DoH listener (also toggled at runtime by the
@@ -2029,6 +2035,7 @@ func (s *Server) Start() error {
 			doch.TLSConfig = s.certTLSConfig()
 			ln, err := net.Listen("tcp", s.cfg.DoHAddr)
 			if err != nil {
+				s.Shutdown()
 				return fmt.Errorf("blipd: doh listen: %w", err)
 			}
 			return doch.ServeTLS(limitConns(ln, maxDoHConnections), "", "")
@@ -2036,19 +2043,23 @@ func (s *Server) Start() error {
 		if s.cfg.CertFile != "" && s.cfg.KeyFile != "" {
 			pair, err := tls.LoadX509KeyPair(s.cfg.CertFile, s.cfg.KeyFile)
 			if err != nil {
+				s.Shutdown()
 				return fmt.Errorf("blipd: load DoH cert: %w", err)
 			}
 			doch.TLSConfig = TLSConfigFor(&pair)
 			ln, err := net.Listen("tcp", s.cfg.DoHAddr)
 			if err != nil {
+				s.Shutdown()
 				return fmt.Errorf("blipd: doh listen: %w", err)
 			}
 			return doch.ServeTLS(limitConns(ln, maxDoHConnections), "", "")
 		}
+		s.Shutdown()
 		return fmt.Errorf("blipd: doh_tls enabled but no certificate configured (set cert_file/key_file or tls_dir)")
 	}
 	ln, err := net.Listen("tcp", s.cfg.DoHAddr)
 	if err != nil {
+		s.Shutdown()
 		return fmt.Errorf("blipd: doh listen: %w", err)
 	}
 	return doch.Serve(limitConns(ln, maxDoHConnections))

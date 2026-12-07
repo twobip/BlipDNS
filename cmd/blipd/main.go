@@ -372,13 +372,19 @@ func main() {
 	// serve. Refusing a TLS listener would take a working fleet offline for
 	// what is a documented trust-model property, not a vulnerability.
 	adminTLSServing := adminTLS || (cfg.DoHTLS && tlsCert != nil)
-	plan := planAdminListener(cfg.AdminAddr, cfg.AdminToken != "", cfg.AdminToken == "" && cfg.StateFile != "", adminTLSServing, cfg.AdminAllowUnpinnedRemote)
+	if cfg.AdminToken != "" || cfg.StateFile != "" {
+		srv.SetMgmtToken(cfg.AdminToken)
+		srv.ControlServer().ConfigureAdoption(cfg.StateFile, cfg.InstanceID)
+	}
+	// ConfigureAdoption has read the state file: only a genuinely pending
+	// claim needs the cleartext gate. An already-adopted node with no static
+	// token must keep serving its existing controller after an upgrade.
+	claimPending := cfg.AdminToken == "" && srv.ControlServer().CurrentClaimCode() != ""
+	plan := planAdminListener(cfg.AdminAddr, cfg.AdminToken != "", claimPending, adminTLSServing, cfg.AdminAllowUnpinnedRemote)
 	if plan.Warn != "" {
 		log.Printf("blipd: WARNING %s", plan.Warn)
 	}
 	if cfg.AdminToken != "" || cfg.StateFile != "" {
-		srv.SetMgmtToken(cfg.AdminToken)
-		srv.ControlServer().ConfigureAdoption(cfg.StateFile, cfg.InstanceID)
 		// M9: expose the one-time claim code box-locally via the 0600 file.
 		// Stdout printing is TTY-only: under systemd stdout is the journal
 		// (StandardOutput=journal), so printing the secret there would defeat

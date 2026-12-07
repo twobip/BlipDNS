@@ -393,3 +393,34 @@ func TestKeyOfNilIsZero(t *testing.T) {
 		t.Fatalf("KeyOf(nil) = %+v, want zero", got)
 	}
 }
+
+func TestByteAccountingReleasesOnExpiryDeleteAndPurge(t *testing.T) {
+	c := New(time.Hour, 1000)
+	defer c.Stop()
+	c.now = func() time.Time { return time.Unix(1000, 0) }
+	m := mkMsg("acct.test", 5)
+	k := KeyOf(m)
+	c.Set(k, m)
+	if c.bytes == 0 {
+		t.Fatal("bytes not recorded on Set")
+	}
+	c.now = func() time.Time { return time.Unix(1010, 0) }
+	if _, ok := c.Get(k); ok {
+		t.Fatal("expired entry served")
+	}
+	if c.bytes != 0 {
+		t.Fatalf("bytes after lazy expiry = %d, want 0", c.bytes)
+	}
+	m2 := mkMsg("acct2.test", 60)
+	k2 := KeyOf(m2)
+	c.Set(k2, m2)
+	c.Delete(k2)
+	if c.bytes != 0 {
+		t.Fatalf("bytes after Delete = %d, want 0", c.bytes)
+	}
+	c.Set(k2, m2)
+	c.Purge()
+	if c.bytes != 0 {
+		t.Fatalf("bytes after Purge = %d, want 0", c.bytes)
+	}
+}

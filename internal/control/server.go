@@ -439,7 +439,18 @@ func (s *Server) ServeTLS(addr, certFile, keyFile string) error {
 		// whole-response write deadline would kill idle streams.
 		ReadTimeout: 10 * time.Second,
 		IdleTimeout: 60 * time.Second,
-		TLSConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			},
+			PreferServerCipherSuites: true,
+		},
 	}
 	return srv.ListenAndServeTLS(certFile, keyFile)
 }

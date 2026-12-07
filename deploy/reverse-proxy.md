@@ -53,6 +53,8 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  # blipd/blipc trust only X-Forwarded-For. CF-Connecting-IP and X-Real-IP
+  # are ignored for identity, so always set XFF (append or overwrite).
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
     proxy_read_timeout 90s; # SSE /api/events keepalive is 15s

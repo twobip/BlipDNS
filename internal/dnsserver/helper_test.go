@@ -57,9 +57,8 @@ func TestClientIPFromReqIgnoresCFWithoutXFF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := clientIPFromReq(r, trusted)
-	if got == nil || got.String() != "127.0.0.1" {
-		t.Fatalf("client IP = %v, want peer (CF without XFF is not trusted)", got)
+	if got := clientIPFromReq(r, trusted); got != nil {
+		t.Fatalf("client IP = %v, want nil (no XFF = no identity)", got)
 	}
 }
 
@@ -70,9 +69,8 @@ func TestClientIPFromReqGarbageXFFIgnoresCF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := clientIPFromReq(r, trusted)
-	if got == nil || got.String() != "127.0.0.1" {
-		t.Fatalf("client IP = %v, want RemoteAddr peer (XFF garbage must not fall through to CF)", got)
+	if got := clientIPFromReq(r, trusted); got != nil {
+		t.Fatalf("client IP = %v, want nil (garbage XFF = no identity)", got)
 	}
 }
 

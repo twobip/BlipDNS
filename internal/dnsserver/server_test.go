@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/twobip/BlipDNS/internal/blocklist"
@@ -1063,5 +1064,36 @@ func TestServePrivatePTRNeverForwards(t *testing.T) {
 	up.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("upstream calls = %d after a public PTR, want 1", calls)
+	}
+}
+
+func TestStartServesUDPAndTCP(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.DNSAddr = freePort(t)
+	srv.cfg.DoHAddr = freePort(t)
+	srv.cfg.DoHTLS = false
+	go func() { _ = srv.Start() }()
+	defer srv.Shutdown()
+
+	q := new(dns.Msg)
+	q.SetQuestion("allowed.test.", dns.TypeA)
+	for _, network := range []string{"udp", "tcp"} {
+		c := &dns.Client{Net: network, Timeout: time.Second}
+		var lastErr error
+		for i := 0; i < 20; i++ {
+			resp, _, err := c.Exchange(q, srv.cfg.DNSAddr)
+			if err == nil {
+				if len(resp.Answer) == 0 {
+					t.Fatalf("%s: no answer", network)
+				}
+				lastErr = nil
+				break
+			}
+			lastErr = err
+			time.Sleep(25 * time.Millisecond)
+		}
+		if lastErr != nil {
+			t.Fatalf("%s: %v", network, lastErr)
+		}
 	}
 }

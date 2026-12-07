@@ -95,6 +95,11 @@ func TestPlanAdminListenerClaimMode(t *testing.T) {
 	if p := planAdminListener("0.0.0.0:8443", false, true, true, false); !p.Serve || p.Warn != "" || p.Err != "" {
 		t.Fatalf("claim TLS = %+v, want serve", p)
 	}
+	// Already adopted, no static token: the cleartext listener must keep
+	// serving the existing controller (upgrade compatibility).
+	if p := planAdminListener("0.0.0.0:8444", false, false, false, false); !p.Serve || p.Err != "" {
+		t.Fatalf("adopted cleartext = %+v, want serve", p)
+	}
 }
 
 func TestAdminListenIsLoopback(t *testing.T) {

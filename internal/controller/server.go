@@ -651,20 +651,16 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	// Without a setup token, only a direct loopback peer may claim the
-	// controller. This keeps the embedded/first-boot path working while an
-	// exposed controller cannot be taken over by the first visitor.
-	if s.setupToken == "" && !isLoopbackIP(s.clientIP(r)) {
-		http.Error(w, "setup requires a setup token or loopback access", http.StatusForbidden)
-		return
-	}
-	// setupMu is held for the whole handler, so these fields are stable.
-	// A token is optional only for loopback callers; embedders and remote
-	// deployments pass the 0600 setup token from EnsureSetupToken.
-	wantToken := s.setupToken
-	if wantToken != "" && !constantTimeEq(req.Token, wantToken) {
-		http.Error(w, "invalid setup token", http.StatusForbidden)
-		return
+	// Only a direct loopback peer may claim without the token. A trusted
+	// proxy on loopback is not "same-box access": its clients reach us
+	// remotely (and a proxy that omits XFF would otherwise be enough to
+	// claim the controller).
+	directLoopback := isLoopbackIP(peerIP(r)) && !s.getTrust().IsTrustedPeer(r)
+	if !directLoopback {
+		if s.setupToken == "" || !constantTimeEq(req.Token, s.setupToken) {
+			http.Error(w, "setup requires a setup token or direct loopback access", http.StatusForbidden)
+			return
+		}
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	if len(req.Username) < 1 || len(req.Username) > 64 {
@@ -695,6 +691,13 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.Configure(req.Username, string(hash)) {
 		http.Error(w, "setup already completed", http.StatusForbidden)
 		return
+	}
+	// The one-time token is spent: remove the 0600 file so it does not
+	// linger as a credential on disk.
+	if s.setupToken != "" && s.configPath != "" {
+		if err := os.Remove(s.configPath + ".setup-token"); err != nil && !os.IsNotExist(err) {
+			log.Printf("blipc: setup token cleanup: %v", err)
+		}
 	}
 	id, err := s.auth.Login(req.Username, req.Password, s.clientIP(r))
 	if err != nil {
