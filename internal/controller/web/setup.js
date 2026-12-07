@@ -18,9 +18,11 @@
   // other interfaces. A proxy hostname/443 is not: bind the backend's own
   // default host/port instead.
   var isIPLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(arrivalHost) || arrivalHost.indexOf(":") >= 0;
+  var isLoopbackHost = arrivalHost === "localhost" || arrivalHost === "127.0.0.1" || arrivalHost === "::1" || arrivalHost === "[::1]";
   var initialBind = {
-    host: isIPLiteral ? arrivalHost : "0.0.0.0",
-    port: (arrivalPort === "443" || arrivalPort === "80") ? "8500" : arrivalPort
+    host: isLoopbackHost ? "127.0.0.1" : (isIPLiteral ? arrivalHost : "0.0.0.0"),
+    // A proxy hostname/port is the frontend, not the backend blipc binds.
+    port: (!isLoopbackHost && !isIPLiteral) ? "8500" : arrivalPort
   };
 
   function $(id) { return document.getElementById(id); }

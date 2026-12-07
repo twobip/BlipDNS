@@ -266,11 +266,26 @@ func main() {
 	// the wizard asks for the permanent bind and saves it for the next boot.
 	authConfigured := cfg.Username != "" && authPass != "" && controller.NewAuth(cfg.Username, authPass).Configured()
 	if !authConfigured {
-		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], setupURLHost(cfg.Listen))
+		setupHost := setupURLHost(cfg.Listen)
+		if dashboardTLS {
+			// The generated cert covers the machine hostname and localhost, not
+			// arbitrary private LAN IPs; prefer the hostname URL for first run.
+			if hn, err := os.Hostname(); err == nil && hn != "" {
+				if _, port, perr := net.SplitHostPort(cfg.Listen); perr == nil {
+					setupHost = net.JoinHostPort(hn, port)
+				}
+			}
+		}
+		log.Printf("blipc: first-run setup (one-time): open http%s://%s/setup to create the administrator account", map[bool]string{true: "s", false: ""}[dashboardTLS], setupHost)
+		if ipHost := setupURLHost(cfg.Listen); ipHost != setupHost {
+			log.Printf("blipc: if the hostname does not resolve, use https://%s/setup (the self-signed cert may not cover that IP; add it to tls_san)", ipHost)
+		}
 		if !isLoopbackListen(cfg.Listen) {
 			log.Printf("blipc: WARNING first-run setup is reachable on %s: anyone who can reach it can claim the controller. Claim it now, or bind 127.0.0.1 until setup.", cfg.Listen)
 		}
-		log.Printf("blipc: setup uses a self-signed certificate; if the browser rejects the address, add it to tls_san or use the machine hostname")
+		if dashboardTLS {
+			log.Printf("blipc: setup uses a self-signed certificate; accept the browser warning or add the URL host to tls_san")
+		}
 	}
 	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped
