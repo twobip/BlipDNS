@@ -126,9 +126,14 @@ func Load(path string) (*Config, error) {
 	// Fail closed on copy-pasted placeholder tokens: an operator who copies
 	// the example config verbatim would otherwise run with a publicly known
 	// management token. Empty is fine (claim-code bootstrap / ephemeral).
-	if c.AdminToken == "test-token" || c.AdminToken == "replace-me-with-a-secret-token" ||
-		c.AdminToken == "__BLIP_ADMIN_TOKEN__" || strings.HasPrefix(c.AdminToken, "REPLACE-ME") {
+	tok := strings.TrimSpace(c.AdminToken)
+	low := strings.ToLower(tok)
+	if low == "test-token" || low == "replace-me-with-a-secret-token" ||
+		low == "__blip_admin_token__" || strings.HasPrefix(low, "replace-me") {
 		return nil, fmt.Errorf("config: admin_token is a placeholder; generate one with: openssl rand -hex 32")
+	}
+	if tok != "" && len(tok) < 32 {
+		log.Printf("config: WARNING admin_token is only %d characters; use 32+ random bytes (openssl rand -hex 32)", len(tok))
 	}
 	return c, nil
 }

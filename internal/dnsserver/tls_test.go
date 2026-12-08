@@ -56,3 +56,13 @@ func TestCertTLSConfigNegotiatesHybridKEM(t *testing.T) {
 		t.Fatalf("negotiated curve %v, want X25519MLKEM768", got)
 	}
 }
+
+func TestTLSConfigForHardened(t *testing.T) {
+	cfg := TLSConfigFor(&tls.Certificate{})
+	if cfg == nil || cfg.MinVersion != tls.VersionTLS12 || len(cfg.CipherSuites) == 0 {
+		t.Fatalf("TLSConfigFor = %+v, want hardened config", cfg)
+	}
+	if TLSConfigFor(nil) != nil {
+		t.Fatal("TLSConfigFor(nil) should be nil")
+	}
+}

@@ -166,3 +166,17 @@ gh release delete dev --cleanup-tag --yes --repo twobip/BlipDNS
 
 Until that delete happens the name collision still exists in any clone that
 fetches the tag.
+
+## 4. Trusted proxies must send X-Forwarded-For
+
+blipd and blipc now trust only the rightmost `X-Forwarded-For` token from a
+configured `trusted_proxies` peer. `CF-Connecting-IP` and `X-Real-IP` are
+ignored: a generic proxy forwards client headers verbatim, so those values are
+not an identity source. Configure the proxy to set or append
+`X-Forwarded-For`. A DoH request through a trusted proxy with no usable XFF is
+rejected with `400` rather than being attributed to the proxy address.
+
+An already-adopted blipd with no static `admin_token` keeps its existing
+cleartext management listener after this upgrade; only a genuinely pending
+claim code is gated. Set `admin_allow_unpinned_remote: true` if you are
+deliberately bootstrapping over cleartext.

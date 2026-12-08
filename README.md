@@ -48,26 +48,31 @@ missing) to clone the pinned ref and build locally instead; that path needs Go
 `/usr/local/go-blipdns-1.27.4` when the distro Go is older. Later runs reuse
 that installation and do not download Go again:
 
-```bash
-curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipd.sh | sudo bash -s -- --install-deps
-curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh | sudo bash -s -- --install-deps
-```
-
-Prefer download-then-inspect over piping to root: the installers refuse
-unsigned releases (missing `.sig` is fatal), but a pipe executes whatever
-the mirror serves before you can read it.
+Download the installer, inspect it, then run it. The script contains the
+release signature trust anchor, so piping it to root would trust whatever the
+mirror served before you could read it.
 
 ```bash
-curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipd.sh -o /tmp/install-blipd.sh
+# Pin the latest release tag (do not use master).
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/twobip/BlipDNS/v0.9.0/scripts/install-blipd.sh -o /tmp/install-blipd.sh
 less /tmp/install-blipd.sh   # inspect, then:
 sudo bash /tmp/install-blipd.sh --install-deps
+
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/twobip/BlipDNS/v0.9.0/scripts/install-blipc.sh -o /tmp/install-blipc.sh
+less /tmp/install-blipc.sh
+sudo bash /tmp/install-blipc.sh --install-deps
 ```
 
 ### Resolver daemon (blipd)
 
 ```bash
-curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipd.sh | sudo bash
-# or: sudo bash -s stable   # pin to the latest tagged release
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/twobip/BlipDNS/v0.9.0/scripts/install-blipd.sh -o /tmp/install-blipd.sh
+less /tmp/install-blipd.sh
+sudo bash /tmp/install-blipd.sh
+# or: sudo bash /tmp/install-blipd.sh --install-deps
 ```
 
 Installs:
@@ -86,8 +91,10 @@ sudo grep '^admin_token:' /etc/blipd/blipd.yaml
 ### Controller (blipc + blipctl)
 
 ```bash
-curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh | sudo bash
-# or: sudo bash -s stable
+curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/twobip/BlipDNS/v0.9.0/scripts/install-blipc.sh -o /tmp/install-blipc.sh
+less /tmp/install-blipc.sh
+sudo bash /tmp/install-blipc.sh
 ```
 
 Installs:
@@ -108,7 +115,7 @@ If systemd is not available, run blipc manually and keep it running:
 sudo /usr/local/bin/blipc -config /etc/blipc/blipc.yaml
 ```
 
-Copy the setup URL printed by blipc. Open it in a browser. The setup wizard walks through three steps: administrator account (an **8–72 character** password, you are signed in automatically), dashboard bind address (applies after a controller restart), and adopting a blipd instance (skippable). After the account is created, setup is disabled and you can manage instances from the dashboard. No token is needed: whoever opens the setup page first claims the controller, so use it on a trusted network or over HTTPS, and start the service only when you are ready to claim it.
+Copy the setup URL printed by blipc. The wizard walks through three steps: administrator account (an **8–72 character** password, you are signed in automatically), dashboard bind address (asked here and applied after a controller restart), and adopting a blipd instance (skippable). There is no setup token: whoever opens `/setup` first claims the controller. Claim it immediately after install; until the account exists, anyone who can reach the listener can become administrator. If someone else claims it, stop blipc and remove `username`, `password`, and `password_hash` from `/etc/blipc/blipc.yaml`, then restart.
 
 Both scripts accept an optional argument: `master` (default), `stable`, or a version tag (e.g. `v1.2.3`), plus the `--install-deps` option. They clone the repo, build from source, and install under `/usr/local/bin` with secure config directories.
 

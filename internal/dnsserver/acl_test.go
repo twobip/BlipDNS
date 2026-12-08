@@ -111,3 +111,27 @@ func TestSetAllowedNetworks(t *testing.T) {
 		t.Errorf("AllowedNetworks after clear = %v, want empty", got)
 	}
 }
+
+func TestNewDefaultsClosedForExposedDoH(t *testing.T) {
+	s, err := New(Config{
+		DNSAddr:  "127.0.0.1:5353",
+		DoHAddr:  "0.0.0.0:8443",
+		Upstream: "udp://127.0.0.1:53",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.AllowedNetworks(); !slices.Equal(got, control.DefaultAllowedNetworks()) {
+		t.Fatalf("exposed DoH ACL = %v, want default %v", got, control.DefaultAllowedNetworks())
+	}
+}
+
+func TestSetDoHHTTPAddrRefusesOpenWildcard(t *testing.T) {
+	s, err := New(Config{DNSAddr: "127.0.0.1:5353", Upstream: "udp://127.0.0.1:53"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDoHHTTPAddr("0.0.0.0:0"); err == nil {
+		t.Fatal("expected refusal for open recursion on a wildcard plain-DoH listener")
+	}
+}

@@ -82,6 +82,26 @@ func TestCheckBootConfig(t *testing.T) {
 // learns the token has full control, which is why blipd refuses to open the
 // listener without an explicit ack. An empty or wildcard host binds every
 // interface and must never count as loopback.
+// Claim-mode instances have no static token, but they do generate an
+// ephemeral token and a claim code. A cleartext remote listener must be
+// gated exactly like a static token: the code and token are on the wire.
+func TestPlanAdminListenerClaimMode(t *testing.T) {
+	if p := planAdminListener("0.0.0.0:8444", false, true, false, false); p.Serve || !strings.Contains(p.Err, "cleartext") {
+		t.Fatalf("claim cleartext = %+v, want refusal", p)
+	}
+	if p := planAdminListener("0.0.0.0:8444", false, true, false, true); !p.Serve || !strings.Contains(p.Warn, "CLEARTEXT") {
+		t.Fatalf("claim cleartext acked = %+v, want warn-and-serve", p)
+	}
+	if p := planAdminListener("0.0.0.0:8443", false, true, true, false); !p.Serve || p.Warn != "" || p.Err != "" {
+		t.Fatalf("claim TLS = %+v, want serve", p)
+	}
+	// Already adopted, no static token: the cleartext listener must keep
+	// serving the existing controller (upgrade compatibility).
+	if p := planAdminListener("0.0.0.0:8444", false, false, false, false); !p.Serve || p.Err != "" {
+		t.Fatalf("adopted cleartext = %+v, want serve", p)
+	}
+}
+
 func TestAdminListenIsLoopback(t *testing.T) {
 	cases := map[string]bool{
 		"127.0.0.1:8444": true,
@@ -131,7 +151,7 @@ func TestPlanAdminListener(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			p := planAdminListener(c.addr, c.static, c.tls, c.allow)
+			p := planAdminListener(c.addr, c.static, false, c.tls, c.allow)
 			if p.Serve != c.wantServe {
 				t.Fatalf("Serve = %v, want %v (err=%q)", p.Serve, c.wantServe, p.Err)
 			}

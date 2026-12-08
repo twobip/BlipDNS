@@ -372,13 +372,19 @@ func main() {
 	// serve. Refusing a TLS listener would take a working fleet offline for
 	// what is a documented trust-model property, not a vulnerability.
 	adminTLSServing := adminTLS || (cfg.DoHTLS && tlsCert != nil)
-	plan := planAdminListener(cfg.AdminAddr, cfg.AdminToken != "", adminTLSServing, cfg.AdminAllowUnpinnedRemote)
+	if cfg.AdminToken != "" || cfg.StateFile != "" {
+		srv.SetMgmtToken(cfg.AdminToken)
+		srv.ControlServer().ConfigureAdoption(cfg.StateFile, cfg.InstanceID)
+	}
+	// ConfigureAdoption has read the state file: only a genuinely pending
+	// claim needs the cleartext gate. An already-adopted node with no static
+	// token must keep serving its existing controller after an upgrade.
+	claimPending := cfg.AdminToken == "" && srv.ControlServer().CurrentClaimCode() != ""
+	plan := planAdminListener(cfg.AdminAddr, cfg.AdminToken != "", claimPending, adminTLSServing, cfg.AdminAllowUnpinnedRemote)
 	if plan.Warn != "" {
 		log.Printf("blipd: WARNING %s", plan.Warn)
 	}
 	if cfg.AdminToken != "" || cfg.StateFile != "" {
-		srv.SetMgmtToken(cfg.AdminToken)
-		srv.ControlServer().ConfigureAdoption(cfg.StateFile, cfg.InstanceID)
 		// M9: expose the one-time claim code box-locally via the 0600 file.
 		// Stdout printing is TTY-only: under systemd stdout is the journal
 		// (StandardOutput=journal), so printing the secret there would defeat
@@ -445,8 +451,14 @@ func main() {
 				return
 			}
 			if adminTLS {
+				pair, err := tls.LoadX509KeyPair(*adminTLSCert, *adminTLSKey)
+				if err != nil {
+					log.Printf("blipd: admin server: load TLS pair: %v", err)
+					return
+				}
+				adminSrv.TLSConfig = dnsserver.TLSConfigFor(&pair)
 				log.Printf("blipd: management API on https://%s (TLS)", cfg.AdminAddr)
-				if err := adminSrv.ListenAndServeTLS(*adminTLSCert, *adminTLSKey); err != nil && err != http.ErrServerClosed {
+				if err := adminSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
 					log.Printf("blipd: admin server: %v", err)
 				}
 				return
@@ -624,8 +636,9 @@ type adminListenPlan struct {
 	Err   string // non-empty: log at ERROR and do not open the listener
 }
 
-// planAdminListener decides whether a static admin_token may open a listener on
-// addr. The two failure modes are not equivalent:
+// planAdminListener decides whether a credentialed management listener (a
+// static admin_token or a pending claim-code bootstrap) may open on addr. The
+// two failure modes are not equivalent:
 //
 //   - cleartext on a non-loopback address: the bearer token itself is
 //     readable off the wire, so anyone sniffing the segment has full control.
@@ -638,11 +651,16 @@ type adminListenPlan struct {
 //     take a fleet offline on upgrade.
 //
 // Loopback is always served: the box is the boundary.
-func planAdminListener(addr string, staticToken, tlsServing, allowUnpinnedRemote bool) adminListenPlan {
-	if !staticToken || adminListenIsLoopback(addr) {
+func planAdminListener(addr string, staticToken, claimPending, tlsServing, allowUnpinnedRemote bool) adminListenPlan {
+	if (!staticToken && !claimPending) || adminListenIsLoopback(addr) {
 		return adminListenPlan{Serve: true}
 	}
 	if tlsServing {
+		if claimPending {
+			// The claim-code handshake pins the first controller; TLS keeps
+			// the one-time code and token off the wire.
+			return adminListenPlan{Serve: true}
+		}
 		return adminListenPlan{
 			Serve: true,
 			Warn:  fmt.Sprintf("management API on %q uses a static admin_token and is UNPINNED: the API is TLS-protected, but any peer that can reach it and knows the token has full control and no controller pinning applies. Bind admin_addr to 127.0.0.1 and adopt with a claim code if you want pinning.", addr),
@@ -651,12 +669,12 @@ func planAdminListener(addr string, staticToken, tlsServing, allowUnpinnedRemote
 	if allowUnpinnedRemote {
 		return adminListenPlan{
 			Serve: true,
-			Warn:  fmt.Sprintf("management API on %q is CLEARTEXT and UNPINNED with a static admin_token (admin_allow_unpinned_remote: true): the bearer token is readable on the network path and any peer that knows it has full control. Terminate TLS in front of it.", addr),
+			Warn:  fmt.Sprintf("management API on %q is CLEARTEXT and UNPINNED with a management credential (admin_allow_unpinned_remote: true): the bearer token or adoption code is readable on the network path and any peer that knows it has full control. Terminate TLS in front of it.", addr),
 		}
 	}
 	return adminListenPlan{
 		Serve: false,
-		Err:   fmt.Sprintf("not starting the management API: admin_addr %q is not loopback while a static admin_token is configured and the listener has no TLS, so the bearer token would cross the network in cleartext and any host that reads it has full control. Bind admin_addr to 127.0.0.1 (the default) and adopt with a claim code, enable TLS, or set admin_allow_unpinned_remote: true to accept the risk. DNS and DoH keep serving.", addr),
+		Err:   fmt.Sprintf("not starting the management API: admin_addr %q is not loopback while the management API has a static token or pending adoption code and the listener has no TLS, so the credential would cross the network in cleartext and any host that reads it has full control. Bind admin_addr to 127.0.0.1 (the default) and adopt with a claim code, enable TLS, or set admin_allow_unpinned_remote: true to accept the risk. DNS and DoH keep serving.", addr),
 	}
 }
 

@@ -3,13 +3,14 @@
 # install-blipc.sh — install the BlipDNS controller (blipc) and CLI (blipctl)
 # and set up a systemd service for blipc.
 #
-# Usage:  curl -sL https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh | sudo bash
+# Usage:  download this script from a pinned release tag, inspect it, then run
+#         sudo bash install-blipc.sh
 # Optional: append --install-deps to install prerequisites (curl, CA certs) first.
 #           append --build-from-source to clone + build instead of downloading release binaries.
 #           append --local to build from the current checkout instead of downloading or cloning.
 #
-# M16: avoid blind curl|sh when you can. Prefer downloading the installer,
-# verifying it against the pinned git ref, then running it:
+# Do not pipe a moving master URL to root: the script embeds the release
+# signature trust anchor, so the pipe trusts the mirror before verification.
 #   curl -fsSL --proto '=https' --tlsv1.2 \
 #     https://raw.githubusercontent.com/twobip/BlipDNS/master/scripts/install-blipc.sh -o /tmp/install-blipc.sh
 #   # verify: compare sha256 against the value published for the release/tag,
@@ -497,9 +498,11 @@ if [ ! -f "$CONFIG_DIR/blipc.yaml" ]; then
   cat > "$CONFIG_DIR/blipc.yaml" <<'EOF'
 # BlipDNS controller configuration
 # See: https://github.com/twobip/BlipDNS
-# H4: loopback-first default. To expose the dashboard, change to 0.0.0.0:8500
-# only behind an isolated mgmt VLAN (or reverse proxy with auth/TLS).
-listen: "127.0.0.1:8500"
+# First-run default: bind all interfaces so the setup wizard is reachable.
+# Dashboard TLS is on by default; claim the controller immediately, then the
+# wizard saves the permanent bind address. Use 127.0.0.1:8500 behind a proxy
+# or SSH tunnel if the host is directly internet-facing.
+listen: "0.0.0.0:8500"
 # username / password_hash can also be set via BLIPC_USER / BLIPC_PASS_HASH env vars.
 # username: blip
 # password_hash: $2b$12$...   # bcrypt hash from: blipctl hash <password>

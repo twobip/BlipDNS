@@ -1393,7 +1393,7 @@ func TestServerFirstRunSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	fleet := NewFleet(cfgPath)
-	// Standalone default: first-claim setup, no token required.
+	// Standalone default: first-claim, no token.
 	srv := NewServerWithConfig("", "", fleet, nil, cfgPath, "")
 	body, _ := json.Marshal(map[string]string{
 		"username": "admin",
@@ -1401,6 +1401,7 @@ func TestServerFirstRunSetup(t *testing.T) {
 		"confirm":  "correct horse",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/setup", bytes.NewReader(body))
+	req.RemoteAddr = "198.51.100.7:1234" // first-claim works remotely by design
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

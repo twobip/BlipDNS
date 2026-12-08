@@ -111,10 +111,9 @@ func lastForwardedToken(s string) string {
 
 // ClientIP returns the real client IP: the last X-Forwarded-For token when
 // the peer is trusted, else the direct peer. A present-but-unusable XFF
-// falls back to the direct peer, never to CF-Connecting-IP/X-Real-IP: a
-// generic trusted proxy forwards client headers verbatim, letting the
-// client dictate those directly (F-4). CF/X-Real-IP are only consulted when
-// no XFF was sent at all.
+// falls back to the direct peer. CF-Connecting-IP/X-Real-IP are not trusted:
+// a generic proxy forwards client headers verbatim, letting the client
+// dictate them (F-4). Proxies must set X-Forwarded-For.
 func (t *ProxyTrust) ClientIP(r *http.Request) string {
 	if t != nil && t.IsTrustedPeer(r) {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
@@ -122,16 +121,6 @@ func (t *ProxyTrust) ClientIP(r *http.Request) string {
 				return ip.String()
 			}
 			return ClientIP(r)
-		}
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			if ip := net.ParseIP(lastForwardedToken(cf)); ip != nil {
-				return ip.String()
-			}
-		}
-		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
-			if ip := net.ParseIP(lastForwardedToken(real)); ip != nil {
-				return ip.String()
-			}
 		}
 	}
 	return ClientIP(r)

@@ -49,6 +49,19 @@ func TestClientIPFromReqIgnoresCFConnectingIPWhenUntrusted(t *testing.T) {
 	}
 }
 
+func TestClientIPFromReqIgnoresCFWithoutXFF(t *testing.T) {
+	r := httptestRequest("127.0.0.1:1234", "")
+	r.Header.Set("X-Forwarded-For", "")
+	r.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	trusted, err := parseTrustedProxies([]string{"127.0.0.1/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := clientIPFromReq(r, trusted); got != nil {
+		t.Fatalf("client IP = %v, want nil (no XFF = no identity)", got)
+	}
+}
+
 func TestClientIPFromReqGarbageXFFIgnoresCF(t *testing.T) {
 	r := httptestRequest("127.0.0.1:1234", "garbage")
 	r.Header.Set("CF-Connecting-IP", "203.0.113.99")
@@ -56,9 +69,8 @@ func TestClientIPFromReqGarbageXFFIgnoresCF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := clientIPFromReq(r, trusted)
-	if got == nil || got.String() != "127.0.0.1" {
-		t.Fatalf("client IP = %v, want RemoteAddr peer (XFF garbage must not fall through to CF)", got)
+	if got := clientIPFromReq(r, trusted); got != nil {
+		t.Fatalf("client IP = %v, want nil (garbage XFF = no identity)", got)
 	}
 }
 

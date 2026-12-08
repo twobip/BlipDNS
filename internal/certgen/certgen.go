@@ -100,8 +100,10 @@ func EnsurePair(certPath, keyPath string, extraHosts ...string) (*tls.Certificat
 // every DHCP change. Operators that serve by LAN IP should list it in doh_san.
 func expectedSANs(extraHosts []string) ([]string, []net.IP) {
 	names := []string{"localhost"}
-	if hn := hostname(); hn != "" {
+	if hn := hostname(); hn != "" && isValidSANHostname(hn) {
 		names = append(names, hn)
+	} else if hn != "" {
+		log.Printf("certgen: warning: skipping invalid hostname SAN %q", hn)
 	}
 	ips := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
 	for _, h := range extraHosts {

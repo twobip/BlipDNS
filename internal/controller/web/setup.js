@@ -6,13 +6,27 @@
   var skipBtn = document.getElementById("setup-skip");
   var nav = document.getElementById("setup-nav");
 
-  // Optional: embedders can supply #token=...; the standalone daemon uses
-  // first-claim setup and sends an empty token.
+  // Optional embedder token; the standalone daemon uses first-claim.
   var setupToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") || "";
+  if (setupToken) window.history.replaceState(null, "", window.location.pathname + window.location.search);
   var step = 1;
   var accountDone = false;
   var adopted = false;
-  var initialBind = { host: window.location.hostname, port: window.location.port || (window.location.protocol === "https:" ? "443" : "80") };
+  var arrivalHost = window.location.hostname;
+  var arrivalPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+  // A direct LAN IP is a valid permanent bind and keeps the dashboard off
+  // other interfaces. A proxy hostname/443 is not: bind the backend's own
+  // default host/port instead.
+  var isIPLiteral = /^\d{1,3}(\.\d{1,3}){3}$/.test(arrivalHost) || arrivalHost.indexOf(":") >= 0;
+  var isLoopbackHost = arrivalHost === "localhost" || arrivalHost === "127.0.0.1" || arrivalHost === "::1" || arrivalHost === "[::1]";
+  var initialBind = {
+    host: isLoopbackHost ? "127.0.0.1" : (isIPLiteral ? arrivalHost : "0.0.0.0"),
+    // A proxy hostname/port is the frontend, not the backend blipc binds.
+    // Never prefill 80/443: blipc runs unprivileged and cannot bind them.
+    port: (!isLoopbackHost && !isIPLiteral)
+      ? "8500"
+      : ((arrivalPort === "443" || arrivalPort === "80") ? "8500" : arrivalPort)
+  };
 
   function $(id) { return document.getElementById(id); }
   function fail(msg) { err.textContent = msg; err.classList.add("show"); }
@@ -76,15 +90,20 @@
     });
   });
 
-  // Step 2: bind address. Saved only when changed; needs a restart to apply.
+  function joinHostPort(host, port) {
+    if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") return "[" + host + "]:" + port;
+    return host + ":" + port;
+  }
+
+  // Step 2: bind address. Always persist the chosen address: accepting the
+  // prefilled arrival host must not leave the shipped 0.0.0.0 wildcard on disk.
   function saveBind() {
     var host = $("bind-host").value.trim();
     var port = $("bind-port").value.trim();
     if (!host) { fail("Interface/host is required."); return Promise.resolve(false); }
     if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) { fail("Port must be 1-65535."); return Promise.resolve(false); }
-    if (host === initialBind.host && port === String(initialBind.port)) return Promise.resolve(true);
     nextBtn.disabled = true;
-    return api("/api/setup/listen", { listen: host + ":" + port }).then(function (res) {
+    return api("/api/setup/listen", { listen: joinHostPort(host, port) }).then(function (res) {
       nextBtn.disabled = false;
       note("Bind address saved (" + res.listen + "). Restart the controller to apply it.");
       return true;
@@ -139,6 +158,29 @@
       fail(e.message || "Adopt failed.");
     });
   });
+
+  // If already configured and authenticated, /setup is the bind editor:
+  // skip account creation and load the persisted listen address.
+  fetch("/api/setup/listen", { headers: { "Accept": "application/json" } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (st) {
+      if (!st || !st.configured) return;
+      accountDone = true;
+      if (st.listen) {
+        var i = st.listen.lastIndexOf(":");
+        if (i > 0) {
+          var h = st.listen.slice(0, i);
+          var p = st.listen.slice(i + 1);
+          if (h.charAt(0) === "[" && h.charAt(h.length - 1) === "]") h = h.slice(1, -1);
+          initialBind.host = h;
+          initialBind.port = p;
+          $("bind-host").value = h;
+          $("bind-port").value = p;
+        }
+      }
+      go(2);
+    })
+    .catch(function () {});
 
   go(1);
 })();

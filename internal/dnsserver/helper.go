@@ -57,19 +57,16 @@ func clientIPFromReq(r *http.Request, trusted []*net.IPNet) net.IP {
 		return net.ParseIP(r.RemoteAddr)
 	}
 	if isTrustedPeer(r, trusted) {
-		// XFF wins over CF when both are present (see above). When XFF
-		// is present but unusable, fall back to RemoteAddr — never to
-		// CF-Connecting-IP, which a verbatim-forwarding proxy lets the
-		// client dictate directly.
+		// Only X-Forwarded-For is trusted. A generic proxy forwards
+		// client-supplied CF-Connecting-IP/X-Real-IP verbatim, so those
+		// are not an identity source for policy, ACL or rate limiting.
+		// Without a usable XFF there is no client identity: return nil so
+		// the caller fails closed instead of treating a loopback/private
+		// proxy address as the client.
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			if ip := net.ParseIP(lastToken(fwd)); ip != nil {
-				return ip
-			}
-		} else if cf := r.Header.Get("CF-Connecting-IP"); cf != "" {
-			if ip := net.ParseIP(lastToken(cf)); ip != nil {
-				return ip
-			}
+			return net.ParseIP(lastToken(fwd))
 		}
+		return nil
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

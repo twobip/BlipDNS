@@ -34,6 +34,8 @@ type Server struct {
 	ui         fs.FS // embedded web assets (index.html etc.)
 	configPath string
 	setupToken string
+	listen     string
+	listenMu   sync.RWMutex
 	setupMu    sync.Mutex
 	sweepOnce  sync.Once
 	selfUpdate *SelfUpdater
@@ -144,6 +146,20 @@ func NewServer(username, password string, fleet *Fleet, ui fs.FS) *Server {
 // setupToken, when non-empty, is required by that setup endpoint.
 func NewServerWithConfig(username, password string, fleet *Fleet, ui fs.FS, configPath, setupToken string) *Server {
 	return &Server{auth: NewAuth(username, password), fleet: fleet, ui: ui, configPath: configPath, setupToken: setupToken, selfUpdate: NewSelfUpdater()}
+}
+
+// SetListen records the configured dashboard address for the setup UI's
+// readback (the wizard can be re-opened after setup to change it).
+func (s *Server) SetListen(addr string) {
+	s.listenMu.Lock()
+	s.listen = addr
+	s.listenMu.Unlock()
+}
+
+func (s *Server) currentListen() string {
+	s.listenMu.RLock()
+	defer s.listenMu.RUnlock()
+	return s.listen
 }
 
 // SetTrustedProxies configures which immediate peers may supply
@@ -511,6 +527,7 @@ func readScopeDenied(path string) bool {
 		"/api/settings",
 		"/api/instances",
 		"/api/instances/update",
+		"/api/update",
 		"/api/records",
 		"/api/client-groups",
 		"/api/blocklist",
@@ -532,6 +549,14 @@ func readScopeDenied(path string) bool {
 		return true
 	}
 	return false
+}
+
+func peerIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // bearerToken extracts a "Bearer <token>" API key from the request.
@@ -572,7 +597,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	id, err := s.auth.Login(req.Username, req.Password, s.clientIP(r))
+	// A trusted proxy on loopback must not make every proxied caller
+	// "loopback": that would disable the lockout. Only a direct loopback
+	// peer is exempt.
+	exempt := isLoopbackIP(peerIP(r)) && !s.getTrust().IsTrustedPeer(r)
+	id, err := s.auth.LoginFrom(req.Username, req.Password, s.clientIP(r), exempt)
 	if err != nil {
 		// Audit every attempt. Without this, a credential attack leaves no
 		// trace anywhere: the only other audit lines cover self-update,
@@ -638,12 +667,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-site request rejected", http.StatusForbidden)
 		return
 	}
-	// setupMu is held for the whole handler, so these fields are stable. A
-	// token is optional: the standalone daemon deliberately uses first-claim
-	// setup (the operator starts it manually via systemd); embedders that
-	// pass a token get the additional check.
-	wantToken := s.setupToken
-	if wantToken != "" && !constantTimeEq(req.Token, wantToken) {
+	// First-claim by default: the standalone daemon leaves setupToken empty,
+	// so whoever reaches /setup first becomes the administrator. Embedders
+	// that pass a token get the optional stricter check.
+	if s.setupToken != "" && !constantTimeEq(req.Token, s.setupToken) {
 		http.Error(w, "invalid setup token", http.StatusForbidden)
 		return
 	}
@@ -660,7 +687,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "passwords do not match", http.StatusBadRequest)
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
 	if err != nil {
 		http.Error(w, "could not secure password", http.StatusInternalServerError)
 		return
@@ -2435,6 +2462,12 @@ func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 		s.serveUIFile(w, "setup.html")
 		return
 	}
+	// A configured, authenticated operator may re-open /setup to change the
+	// dashboard bind after the first-run tab was closed.
+	if (r.URL.Path == "/setup" || r.URL.Path == "/setup.html") && s.auth.Authed(r) {
+		s.serveUIFile(w, "setup.html")
+		return
+	}
 	// Public static assets: js/css/svg/ico/png embed token-free, served without
 	// a session so browsers can load them as relative sub-resources.
 	if isUIAsset(r.URL.Path) {
@@ -2594,7 +2627,25 @@ func persistListenKey(path, listen string) error {
 // Shape is validated here; startup policy (plain-remote refusal) still applies
 // on the next boot, and the new address takes effect after a controller
 // restart — there is no in-process rebind.
+// validateSetupListen rejects an address the daemon cannot bind after a
+// restart: a non-local hostname/IP, or a privileged port while unprivileged.
+// The probe uses port 0 so it does not conflict with the running listener.
+func validateSetupListen(host string, port int) error {
+	if port < 1024 && os.Geteuid() != 0 {
+		return fmt.Errorf("port %d requires root or CAP_NET_BIND_SERVICE; choose 1024 or higher", port)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return fmt.Errorf("address %q is not bindable on this machine: %v", host, err)
+	}
+	return ln.Close()
+}
+
 func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, map[string]interface{}{"configured": s.auth.Configured(), "listen": s.currentListen()})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2617,8 +2668,13 @@ func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "port must be 1-65535", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(host) == "" {
+	host = strings.TrimSpace(host)
+	if host == "" {
 		http.Error(w, "interface/host is required", http.StatusBadRequest)
+		return
+	}
+	if err := validateSetupListen(host, port); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	listen := net.JoinHostPort(host, strconv.Itoa(port))
@@ -2630,5 +2686,6 @@ func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not save listen address", http.StatusInternalServerError)
 		return
 	}
+	s.SetListen(listen)
 	writeJSON(w, map[string]interface{}{"ok": true, "listen": listen, "restart_required": true})
 }

@@ -903,3 +903,23 @@ func TestPooledUDPConnReusedWhenIPUnchanged(t *testing.T) {
 		t.Fatal("a pooled conn aimed at the resolved address was not reused")
 	}
 }
+
+func TestRouteTiePrefersLongerCIDR(t *testing.T) {
+	servers := []UpstreamServer{
+		{Name: "public", Address: "udp://192.0.2.1:53", Priority: 0},
+		{Name: "internal", Address: "udp://192.0.2.2:53", Priority: 0},
+	}
+	p, err := NewPool(servers, []UpstreamRoute{
+		{Name: "catch-all", QnameSuffix: ".corp.", Server: "public"},
+		{Name: "lan", QnameSuffix: ".corp.", ClientCIDR: "10.0.0.0/8", Server: "internal"},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.LabelFor(p.Match("host.corp.", net.IPv4(10, 1, 2, 3))); got != "internal (udp://192.0.2.2:53)" {
+		t.Fatalf("internal client route = %q, want internal", got)
+	}
+	if got := p.LabelFor(p.Match("host.corp.", net.IPv4(203, 0, 113, 9))); got != "public (udp://192.0.2.1:53)" {
+		t.Fatalf("public client route = %q, want public", got)
+	}
+}
