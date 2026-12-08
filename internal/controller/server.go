@@ -35,6 +35,7 @@ type Server struct {
 	configPath string
 	setupToken string
 	listen     string
+	listenMu   sync.RWMutex
 	setupMu    sync.Mutex
 	sweepOnce  sync.Once
 	selfUpdate *SelfUpdater
@@ -149,7 +150,17 @@ func NewServerWithConfig(username, password string, fleet *Fleet, ui fs.FS, conf
 
 // SetListen records the configured dashboard address for the setup UI's
 // readback (the wizard can be re-opened after setup to change it).
-func (s *Server) SetListen(addr string) { s.listen = addr }
+func (s *Server) SetListen(addr string) {
+	s.listenMu.Lock()
+	s.listen = addr
+	s.listenMu.Unlock()
+}
+
+func (s *Server) currentListen() string {
+	s.listenMu.RLock()
+	defer s.listenMu.RUnlock()
+	return s.listen
+}
 
 // SetTrustedProxies configures which immediate peers may supply
 // X-Forwarded-For/Proto/Host (reverse proxy / Cloudflare Tunnel).
@@ -2632,7 +2643,7 @@ func validateSetupListen(host string, port int) error {
 
 func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, map[string]interface{}{"configured": s.auth.Configured(), "listen": s.listen})
+		writeJSON(w, map[string]interface{}{"configured": s.auth.Configured(), "listen": s.currentListen()})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -2675,5 +2686,6 @@ func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not save listen address", http.StatusInternalServerError)
 		return
 	}
+	s.SetListen(listen)
 	writeJSON(w, map[string]interface{}{"ok": true, "listen": listen, "restart_required": true})
 }

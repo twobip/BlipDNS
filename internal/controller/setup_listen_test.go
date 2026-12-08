@@ -38,6 +38,13 @@ func TestSetupListenPersistsOnlyListenKey(t *testing.T) {
 	if !strings.Contains(string(raw), "admin") {
 		t.Fatalf("unrelated keys clobbered: %s", raw)
 	}
+	// The readback must reflect the just-saved value, not the boot value.
+	get := httptest.NewRequest(http.MethodGet, "/api/setup/listen", nil)
+	getRec := httptest.NewRecorder()
+	srv.handleSetupListen(getRec, get)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "0.0.0.0:8600") {
+		t.Fatalf("readback after POST = %d %s", getRec.Code, getRec.Body.String())
+	}
 }
 
 func TestSetupListenRejectsBadInput(t *testing.T) {
@@ -169,5 +176,27 @@ func TestConfiguredOperatorCanReopenSetup(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Set up your BlipDNS controller") {
 		t.Fatalf("authenticated /setup: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSetupListenRequiresSession(t *testing.T) {
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), UI(), "", "")
+	h := srv.Handler()
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req := httptest.NewRequest(method, "/api/setup/listen", strings.NewReader(`{"listen":"0.0.0.0:8500"}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without session: status=%d, want 401", method, rec.Code)
+		}
+	}
+}
+
+func TestConfiguredSetupRedirectsUnauthenticated(t *testing.T) {
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), UI(), "", "")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("unauthenticated configured /setup: status=%d location=%q", rec.Code, rec.Header().Get("Location"))
 	}
 }
