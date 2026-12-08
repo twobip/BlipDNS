@@ -727,7 +727,7 @@ async function renderDetailFeed() {
 }
 
 /* ---------- queries ---------- */
-let qState = { action: "", filter: "", inst: "", cached: "", proto: "" };
+let qState = { action: "", filter: "", inst: "", cached: "", proto: "", since: "24h", range: "1 day" };
 // Paginated query-log state. The log is fetched QL_PAGE rows at a time, newest
 // first, and appended on scroll. Filtering (text + action + instance) is done
 // server-side so the total and the pages are consistent.
@@ -747,6 +747,7 @@ const QL_PAD = 8;      // rows kept rendered beyond the viewport on each side
 const QL_SLIDE = 32;   // max edge rows to swap before a full rebuild is cheaper
 const QL_PREFETCH = 80; // rows from the loaded end at which the next page loads
 let qScrollRaf = 0;
+let qGen = 0;          // bumped per render, so a stale in-flight page cannot land in a newer range
 
 function queryRowHtml(r, i) {
   const action = (r.action || "").toUpperCase();
@@ -784,27 +785,34 @@ async function renderQueries() {
   const tb = $("q-tbody");
   const sc = $("q-scroller");
   qTip.hide();
+  qGen++;
+  qState.since = $("q-range").value;
+  qState.range = rangeLabel("q-range");
   qPage = { offset: 0, total: 0, ended: false, loading: false, rows: [] };
   qWin.start = 0; qWin.end = 0; qWin.n = 0;
   tb.innerHTML = ""; // drop stale rows from the prior filter
   if (sc) sc.scrollTop = 0;
   propsInstanceOptions();
+  $("q-count").textContent = "0 entries · last " + qState.range;
   await fetchQueryPage();
 }
 
 async function fetchQueryPage() {
   if (qPage.loading || qPage.ended) return;
+  const gen = qGen;
   qPage.loading = true;
   const base = "/api/queries?instance=" + encodeURIComponent(qState.inst)
     + "&action=" + encodeURIComponent(qState.action)
     + "&cached=" + encodeURIComponent(qState.cached)
     + "&proto=" + encodeURIComponent(qState.proto)
     + "&filter=" + encodeURIComponent(qState.filter)
-    + "&since=24h&offset=" + qPage.offset + "&limit=" + QL_PAGE;
+    + "&since=" + encodeURIComponent(qState.since)
+    + "&offset=" + qPage.offset + "&limit=" + QL_PAGE;
   let fetched = 0;
   try {
     const res = await API(base);
     const d = await res.json();
+    if (gen !== qGen) return;
     const page = Array.isArray(d.entries) ? d.entries : [];
     qPage.total = Number(d.total) || 0;
     qPage.offset += page.length;
@@ -813,11 +821,12 @@ async function fetchQueryPage() {
     fetched = page.length;
     paintQueryWindow(false);
   } catch (e) {
+    if (gen !== qGen) return;
     $("q-tbody").innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.warn}</div><h4>Query log unavailable</h4><p>${esc(e.message)}</p></div></td></tr>`;
-    $("q-count").textContent = "0 entries";
+    $("q-count").textContent = "0 entries · last " + qState.range;
     qPage.ended = true;
   } finally {
-    qPage.loading = false;
+    if (gen === qGen) qPage.loading = false;
   }
   // Keep filling the viewport if the fetched page left the window short (e.g. a
   // short first page on a tall screen); paintQueryWindow's own prefetch runs
@@ -834,8 +843,8 @@ function paintQueryWindow(force) {
   if (!n) {
     // Render the empty state once; a paint after an error message leaves it be.
     if (!tb.firstElementChild || !tb.firstElementChild.classList.contains("empty-row")) {
-      tb.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.query}</div><h4>No queries</h4><p>Nothing matched in the last 24 hours.</p></div></td></tr>`;
-      $("q-count").textContent = "0 entries";
+      tb.innerHTML = `<tr class="empty-row"><td colspan="7"><div class="empty"><div class="empty-ic">${IC.query}</div><h4>No queries</h4><p>Nothing matched in the selected range.</p></div></td></tr>`;
+      $("q-count").textContent = "0 entries · last " + qState.range;
     }
     qWin.start = 0; qWin.end = 0; qWin.n = 0;
     return;
@@ -854,7 +863,7 @@ function paintQueryWindow(force) {
   // Nothing to do while the window already covers this row range and page append.
   if (!force && start === qWin.start && end === qWin.end && n === qWin.n) return;
   const count = qPage.total > 0 ? qPage.total : n;
-  $("q-count").textContent = n + " of " + count + " entries loaded";
+  $("q-count").textContent = n + " of " + count + " entries loaded · last " + qState.range;
   // A window move is normally one or two rows (slide); a jump that skips past
   // the rendered rows is cheaper to rebuild in one parse than to splice.
   const paged = tb.firstElementChild && tb.firstElementChild.classList.contains("q-pad")
@@ -948,6 +957,12 @@ function refreshQueryTop() {
 function debounce(fn, ms) {
   let t = null;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+
+// rangeLabel returns the selected option's text for a range selector, e.g. "1 day".
+function rangeLabel(id) {
+  const sel = $(id);
+  return sel && sel.selectedOptions.length ? sel.selectedOptions[0].textContent : "";
 }
 
 // latencyHtml renders the answer latency and a cache badge for a query row.
@@ -1574,7 +1589,9 @@ function renderTopCachedDomains(list, total) {
   $("cs-next").disabled = page >= totalPages - 1;
 }
 
-let cState = { inst: "" };
+let cState = { inst: "", since: "24h" };
+let cGen = 0; // bumped per render, so a stale in-flight response cannot overwrite a newer range
+let cRenderedRange = "";
 let rnState = { client: "", kind: "" };
 function clientCellHtml(r) {
   const name = r.name ? esc(r.name) : "";
@@ -1597,17 +1614,28 @@ function clientRowHtml(r) {
   </tr>`;
 }
 async function renderClients() {
+  const gen = ++cGen;
+  cState.since = $("c-range").value;
+  const range = rangeLabel("c-range");
+  if (range !== cRenderedRange) {
+    $("c-ip-count").textContent = "— · last " + range;
+    $("c-client-count").textContent = "— · last " + range;
+    cRenderedRange = range;
+  }
   try {
-    const res = await API("/api/clients?instance=" + encodeURIComponent(cState.inst) + "&since=24h&limit=250");
+    const res = await API("/api/clients?instance=" + encodeURIComponent(cState.inst) + "&since=" + encodeURIComponent(cState.since) + "&limit=250");
+    if (gen !== cGen) return;
     const rows = await res.json();
+    if (gen !== cGen) return;
     propsCInstanceOptions();
     const ips = rows.filter((r) => r.kind === "ip");
     const clients = rows.filter((r) => r.kind !== "ip");
-    $("c-ip-count").textContent = ips.length + " (24h)";
-    $("c-client-count").textContent = clients.length + " (24h)";
-    renderClientRows($("c-ip-tbody"), ips, 6, "No origin IPs", "Nothing queried this resolver in the last 24 hours.");
-    renderClientRows($("c-client-tbody"), clients, 6, "No DoH clients", "No request included a /dns-query/{client-id} path.");
+    $("c-ip-count").textContent = ips.length + " · last " + range;
+    $("c-client-count").textContent = clients.length + " · last " + range;
+    renderClientRows($("c-ip-tbody"), ips, 6, "No origin IPs", "Nothing queried this resolver in the selected range.");
+    renderClientRows($("c-client-tbody"), clients, 6, "No DoH clients", "No request included a /dns-query/{client-id} path in the selected range.");
   } catch (e) {
+    if (gen !== cGen) return;
     renderClientErr($("c-ip-tbody"), e.message);
     renderClientErr($("c-client-tbody"), e.message);
   }
@@ -2900,6 +2928,7 @@ async function restartInstance(id) {
 /* queries */
 $("q-filter").addEventListener("input", debounce((e) => { qState.filter = e.target.value; renderQueries(); }, 300));
 $("q-instance").addEventListener("change", (e) => { qState.inst = e.target.value; renderQueries(); });
+$("q-range").addEventListener("change", (e) => { qState.since = e.target.value; renderQueries(); });
 $("q-refresh").onclick = renderQueries;
 // Windowed rendering: one rAF-throttled repaint per scroll burst, not per event.
 $("q-scroller").addEventListener("scroll", () => {
@@ -2983,6 +3012,7 @@ $("q-proto").addEventListener("change", (e) => { qState.proto = e.target.value; 
 
 /* clients */
 $("c-instance").addEventListener("change", (e) => { cState.inst = e.target.value; renderClients(); });
+$("c-range").addEventListener("change", (e) => { cState.since = e.target.value; renderClients(); });
 $("c-refresh").onclick = renderClients;
 ["c-ip-tbody", "c-client-tbody"].forEach((id) => $(id).addEventListener("click", (e) => {
   const b = e.target.closest("[data-rename]"); if (!b) return;
