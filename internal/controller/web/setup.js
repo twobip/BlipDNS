@@ -90,6 +90,11 @@
     });
   });
 
+  function joinHostPort(host, port) {
+    if (host.indexOf(":") >= 0 && host.charAt(0) !== "[") return "[" + host + "]:" + port;
+    return host + ":" + port;
+  }
+
   // Step 2: bind address. Always persist the chosen address: accepting the
   // prefilled arrival host must not leave the shipped 0.0.0.0 wildcard on disk.
   function saveBind() {
@@ -98,7 +103,7 @@
     if (!host) { fail("Interface/host is required."); return Promise.resolve(false); }
     if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) { fail("Port must be 1-65535."); return Promise.resolve(false); }
     nextBtn.disabled = true;
-    return api("/api/setup/listen", { listen: host + ":" + port }).then(function (res) {
+    return api("/api/setup/listen", { listen: joinHostPort(host, port) }).then(function (res) {
       nextBtn.disabled = false;
       note("Bind address saved (" + res.listen + "). Restart the controller to apply it.");
       return true;
@@ -153,6 +158,29 @@
       fail(e.message || "Adopt failed.");
     });
   });
+
+  // If already configured and authenticated, /setup is the bind editor:
+  // skip account creation and load the persisted listen address.
+  fetch("/api/setup/listen", { headers: { "Accept": "application/json" } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (st) {
+      if (!st || !st.configured) return;
+      accountDone = true;
+      if (st.listen) {
+        var i = st.listen.lastIndexOf(":");
+        if (i > 0) {
+          var h = st.listen.slice(0, i);
+          var p = st.listen.slice(i + 1);
+          if (h.charAt(0) === "[" && h.charAt(h.length - 1) === "]") h = h.slice(1, -1);
+          initialBind.host = h;
+          initialBind.port = p;
+          $("bind-host").value = h;
+          $("bind-port").value = p;
+        }
+      }
+      go(2);
+    })
+    .catch(function () {});
 
   go(1);
 })();

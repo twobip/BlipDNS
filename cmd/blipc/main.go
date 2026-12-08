@@ -279,6 +279,7 @@ func main() {
 		}
 	}
 	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
+	srv.SetListen(cfg.Listen)
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped
 	// cross-site posts). Explicit `strict_csrf: false` restores the legacy
 	// compat mode for API clients that omit Origin/Sec-Fetch-Site.
@@ -534,7 +535,7 @@ func restoreBlocklistSettings(fleet *controller.Fleet, sources, disabled []strin
 }
 
 func load(path string) (*config, error) {
-	c := &config{Listen: "0.0.0.0:8500"}
+	c := &config{}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		// not fatal: allow running with zero instances (add via UI)

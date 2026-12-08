@@ -62,11 +62,15 @@ func TestSetupListenRejectsBadInput(t *testing.T) {
 			t.Errorf("%s: expected 400, got %d", tc.name, rec.Code)
 		}
 	}
+	srv.SetListen("0.0.0.0:8500")
 	req := httptest.NewRequest(http.MethodGet, "/api/setup/listen", nil)
 	rec := httptest.NewRecorder()
 	srv.handleSetupListen(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("GET: expected 405, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET: expected 200, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "0.0.0.0:8500") || !strings.Contains(rec.Body.String(), `"configured":true`) {
+		t.Errorf("GET body = %s", rec.Body.String())
 	}
 }
 
@@ -125,5 +129,45 @@ func TestSaveConfigPreservesDashboardTLSAbsence(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "dashboard_tls: true") {
 		t.Fatalf("explicit dashboard_tls lost: %s", raw)
+	}
+}
+
+func TestSetupListenRejectsUnbindableHost(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "blipc.yaml")
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), nil, cfg, "")
+	req := httptest.NewRequest(http.MethodPost, "/api/setup/listen", strings.NewReader(`{"listen":"203.0.113.1:8600"}`))
+	rec := httptest.NewRecorder()
+	srv.handleSetupListen(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-local host: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSetupListenRejectsPrivilegedPortWhenUnprivileged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; privileged port is allowed")
+	}
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "blipc.yaml")
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), nil, cfg, "")
+	req := httptest.NewRequest(http.MethodPost, "/api/setup/listen", strings.NewReader(`{"listen":"127.0.0.1:80"}`))
+	rec := httptest.NewRecorder()
+	srv.handleSetupListen(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("privileged port: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConfiguredOperatorCanReopenSetup(t *testing.T) {
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), UI(), "", "")
+	h := srv.Handler()
+	cookie := loginSessionCookie(t, h)
+	req := httptest.NewRequest(http.MethodGet, "/setup", nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Set up your BlipDNS controller") {
+		t.Fatalf("authenticated /setup: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
