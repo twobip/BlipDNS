@@ -97,7 +97,9 @@
 
   // Step 2: bind address. Always persist the chosen address: accepting the
   // prefilled arrival host must not leave the shipped 0.0.0.0 wildcard on disk.
+  var bindSaved = "";
   function saveBind() {
+    bindSaved = "";
     var host = $("bind-host").value.trim();
     var port = $("bind-port").value.trim();
     if (!host) { fail("Interface/host is required."); return Promise.resolve(false); }
@@ -105,7 +107,7 @@
     nextBtn.disabled = true;
     return api("/api/setup/listen", { listen: joinHostPort(host, port) }).then(function (res) {
       nextBtn.disabled = false;
-      note("Bind address saved (" + res.listen + "). Restart the controller to apply it.");
+      bindSaved = res.listen || joinHostPort(host, port);
       return true;
     }).catch(function (e) {
       nextBtn.disabled = false;
@@ -118,7 +120,11 @@
   nextBtn.addEventListener("click", function () {
     if (step !== 2) return;
     clear();
-    saveBind().then(function (saved) { if (saved) go(3); });
+    saveBind().then(function (saved) {
+      if (!saved) return;
+      go(3);
+      if (bindSaved) note("Bind address saved (" + bindSaved + "). Restart the controller to apply it.");
+    });
   });
   skipBtn.addEventListener("click", function () { go(4); });
 

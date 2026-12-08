@@ -200,3 +200,23 @@ func TestConfiguredSetupRedirectsUnauthenticated(t *testing.T) {
 		t.Fatalf("unauthenticated configured /setup: status=%d location=%q", rec.Code, rec.Header().Get("Location"))
 	}
 }
+
+func TestSetupListenRejectsPlainRemoteRefusedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "blipc.yaml")
+	srv := NewServerWithConfig("admin", "test-password-123", NewFleet(""), nil, cfg, "")
+	srv.SetPlainRemoteRefused(true)
+	req := httptest.NewRequest(http.MethodPost, "/api/setup/listen", strings.NewReader(`{"listen":"0.0.0.0:8600"}`))
+	rec := httptest.NewRecorder()
+	srv.handleSetupListen(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "refused at startup") {
+		t.Fatalf("plain remote: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Loopback remains valid with plaintext.
+	req = httptest.NewRequest(http.MethodPost, "/api/setup/listen", strings.NewReader(`{"listen":"127.0.0.1:8600"}`))
+	rec = httptest.NewRecorder()
+	srv.handleSetupListen(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback plain: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
