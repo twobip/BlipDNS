@@ -36,9 +36,12 @@ type Server struct {
 	setupToken string
 	listen     string
 	listenMu   sync.RWMutex
-	setupMu    sync.Mutex
-	sweepOnce  sync.Once
-	selfUpdate *SelfUpdater
+	// plainRemoteRefused mirrors the boot-time refusePlainRemote decision so
+	// the setup editor cannot persist a bind the next boot would refuse.
+	plainRemoteRefused bool
+	setupMu            sync.Mutex
+	sweepOnce          sync.Once
+	selfUpdate         *SelfUpdater
 	// trustedProxies gates X-Forwarded-For/Proto/Host for reverse-proxy
 	// deployments. Nil/empty = forwarded headers are never trusted.
 	trustedProxies *ProxyTrust
@@ -160,6 +163,20 @@ func (s *Server) currentListen() string {
 	s.listenMu.RLock()
 	defer s.listenMu.RUnlock()
 	return s.listen
+}
+
+// SetPlainRemoteRefused records whether a non-loopback plaintext bind would
+// be refused at startup. The setup editor uses it to fail at save time rather
+// than bricking the dashboard on the next restart.
+func (s *Server) SetPlainRemoteRefused(refused bool) { s.plainRemoteRefused = refused }
+
+func isLoopbackListenHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // SetTrustedProxies configures which immediate peers may supply
@@ -2678,6 +2695,10 @@ func (s *Server) handleSetupListen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	listen := net.JoinHostPort(host, strconv.Itoa(port))
+	if s.plainRemoteRefused && !isLoopbackListenHost(host) {
+		http.Error(w, "this address would be refused at startup: plain HTTP on a non-loopback listener needs dashboard_tls: true, allow_plain_remote, or trusted_proxies", http.StatusBadRequest)
+		return
+	}
 	if s.configPath == "" {
 		http.Error(w, "setup persistence is unavailable", http.StatusInternalServerError)
 		return

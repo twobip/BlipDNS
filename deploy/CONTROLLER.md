@@ -163,7 +163,9 @@ sudo systemctl status blipc
 ```
 
 The unit runs as an unprivileged `blipc` user, hardened
-(`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `CAP_NET_BIND_SERVICE`).
+(`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`). There is no
+`CAP_NET_BIND_SERVICE`, so the setup editor rejects ports below 1024 unless
+blipc runs as root; use a port >=1024 or grant the capability yourself.
 `NoNewPrivileges` is deliberately left OFF so the self-updater can elevate to
 the root install helper via sudo. Trade-off: leaving it OFF is what allows the
 narrow `blipc-install .../blipc.new` / `blipctl.new` sudo rule to work; turning

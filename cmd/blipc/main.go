@@ -280,6 +280,7 @@ func main() {
 	}
 	srv := controller.NewServerWithConfig(cfg.Username, authPass, fleet, controller.UI(), *cfgPath, "")
 	srv.SetListen(cfg.Listen)
+	srv.SetPlainRemoteRefused(refusePlainRemote("0.0.0.0:8500", dashboardTLS, cfg.AllowPlainRemote, cfg.TrustedProxies))
 	// StrictCSRF defaults true for new deploys (fail closed on header-stripped
 	// cross-site posts). Explicit `strict_csrf: false` restores the legacy
 	// compat mode for API clients that omit Origin/Sec-Fetch-Site.
