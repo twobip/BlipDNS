@@ -101,16 +101,17 @@ type Server struct {
 // Controllers bundles the runtime pieces of blipd the management API
 // reconfigures live. Each is nil until wired (e.g. API-only mode).
 type Controllers struct {
-	DoH       DoHController
-	RateLimit RateLimitController
-	DNSSEC    DNSSECController
-	ACL       ACLController
-	Cache     CacheController
-	Records   RecordController
-	Groups    ClientGroupController
-	Upstream  LocalResolverController
-	HA        HAController
-	Update    UpdateController
+	DoH            DoHController
+	RateLimit      RateLimitController
+	DNSSEC         DNSSECController
+	ACL            ACLController
+	Cache          CacheController
+	Records        RecordController
+	Groups         ClientGroupController
+	BlocklistScope BlocklistScopeController
+	Upstream       LocalResolverController
+	HA             HAController
+	Update         UpdateController
 }
 
 // controllers snapshots the wired controllers.
@@ -220,6 +221,23 @@ func (s *Server) SetRecordController(c RecordController) {
 func (s *Server) SetClientGroupController(c ClientGroupController) {
 	s.mu.Lock()
 	s.ctrls.Groups = c
+	s.mu.Unlock()
+}
+
+// BlocklistScopeController is the piece of the DNS server the management API
+// can reconfigure at runtime: which client groups the global blocklist
+// applies to. The controller reports a hash back via stats to reconcile it.
+type BlocklistScopeController interface {
+	SetBlocklistScope(scope BlocklistScope) error
+	BlocklistScope() BlocklistScope
+	BlocklistScopeHash() uint64
+}
+
+// SetBlocklistScopeController wires the DNS server's blocklist scope into the
+// management API so the controller can push and reconcile it.
+func (s *Server) SetBlocklistScopeController(c BlocklistScopeController) {
+	s.mu.Lock()
+	s.ctrls.BlocklistScope = c
 	s.mu.Unlock()
 }
 
@@ -474,6 +492,7 @@ func (s *Server) handler(local bool) http.Handler {
 	mux.HandleFunc("/api/v1/policies", auth(s.handleListPolicies))
 	mux.HandleFunc("/api/v1/policy", auth(s.handlePolicy))
 	mux.HandleFunc("/api/v1/blocklist", auth(s.handleBlocklist))
+	mux.HandleFunc("/api/v1/blocklist/scope", auth(s.handleBlocklistScope))
 	mux.HandleFunc("/api/v1/doh", auth(s.handleDoH))             // toggle plain-HTTP DoH
 	mux.HandleFunc("/api/v1/ratelimit", auth(s.handleRateLimit)) // per-client QPS
 	mux.HandleFunc("/api/v1/dnssec", auth(s.handleDNSSEC))       // delegated DNSSEC on/off
@@ -740,6 +759,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		// the immutable compiled state under its own lock.
 		if gc := ctrls.Groups; gc != nil {
 			st.GroupsHash = gc.GroupsHash()
+		}
+		if sc := ctrls.BlocklistScope; sc != nil {
+			st.BlocklistScopeHash = sc.BlocklistScopeHash()
 		}
 	}
 	s.addUpstreamStats(st)
@@ -1117,6 +1139,38 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	writeJSON(w, AckResponse{OK: true, Msg: "blocklist updated"})
+}
+
+// handleBlocklistScope reads or replaces the instance's blocklist
+// client-group scope. Kept separate from /api/v1/blocklist so changing the
+// scope never re-uploads the domain list.
+func (s *Server) handleBlocklistScope(w http.ResponseWriter, r *http.Request) {
+	sc := s.controllers().BlocklistScope
+	if sc == nil {
+		http.Error(w, "blocklist scope not available on this instance", http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, sc.BlocklistScope())
+	case http.MethodPut, http.MethodPost:
+		var req SetBlocklistScopeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := ValidateBlocklistScope(req.Scope); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := sc.SetBlocklistScope(req.Scope); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, AckResponse{OK: true, Msg: "blocklist scope set"})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 // RecordsHash returns a stable checksum of a record set so the controller can

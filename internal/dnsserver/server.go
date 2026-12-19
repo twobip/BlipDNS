@@ -130,6 +130,8 @@ type Server struct {
 	cert atomic.Pointer[tls.Certificate]
 	// rec holds static local DNS records (A/AAAA/CNAME) answered before cache/upstream.
 	rec *RecordStore
+	// blockScope is the compiled blocklist client-group scope (nil = all devices).
+	blockScope atomic.Pointer[compiledBlocklistScope]
 	// overrides memoizes per-policy upstream resolvers by spec string.
 	// Specs come from operator policy (bounded set); building a fresh
 	// resolver per query would mint a new http.Transport each time and
@@ -205,6 +207,7 @@ func New(cfg Config) (*Server, error) {
 		allowedNetworks: allowed,
 	}
 	s.dnssec.Store(cfg.DNSSEC)
+	s.blockScope.Store(compileBlocklistScope(control.BlocklistScope{}))
 	if cfg.TLSCert != nil {
 		s.cert.Store(cfg.TLSCert)
 	}
@@ -234,6 +237,7 @@ func New(cfg Config) (*Server, error) {
 	ctrl.SetCacheController(s)
 	ctrl.SetRecordController(s)
 	ctrl.SetClientGroupController(s)
+	ctrl.SetBlocklistScopeController(s)
 	// Keepalived/VRRP is wired by cmd/blipd after the server is constructed,
 	// because the manager belongs to the host rather than the DNS query path.
 	// Seed the rate limit from config (controller can override later). Seed
@@ -1074,7 +1078,7 @@ func freshUpstreamID(caller uint16) (uint16, error) {
 
 // classifyName applies the same policy/blocklist decision used for the qname
 // to an arbitrary name (CNAME/DNAME target or A/AAAA owner).
-func (s *Server) classifyName(clientIP net.IP, clientID, target string) (bool, filter.BlockAction, string, bool) {
+func (s *Server) classifyName(clientIP net.IP, clientID, target string, doh bool) (bool, filter.BlockAction, string, bool) {
 	if s == nil {
 		return false, "", "", false
 	}
@@ -1088,7 +1092,7 @@ func (s *Server) classifyName(clientIP net.IP, clientID, target string) (bool, f
 	} else {
 		action = filter.DefaultAction
 	}
-	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(bare) && !allowed {
+	if s.cfg.Blocklist != nil && s.blocklistApplies(clientIP, clientID, doh) && s.cfg.Blocklist.IsBlockedNormalized(bare) && !allowed {
 		return true, s.cfg.BlockAction, "global", doLog
 	}
 	if blocked {
@@ -1101,12 +1105,12 @@ func (s *Server) classifyName(clientIP net.IP, clientID, target string) (bool, f
 // name. The verdict comes from rrTarget, so it covers every name-bearing type
 // that function understands: CNAME/DNAME/PTR/MX/SRV/NS/SOA/SVCB/HTTPS/NAPTR/
 // CAA/RP targets plus A/AAAA owners.
-func (s *Server) isLocalBlocked(m *dns.Msg, clientIP net.IP, clientID string) bool {
+func (s *Server) isLocalBlocked(m *dns.Msg, clientIP net.IP, clientID string, doh bool) bool {
 	if m == nil {
 		return false
 	}
 	classify := func(target string) bool {
-		ok, _, _, _ := s.classifyName(clientIP, clientID, target)
+		ok, _, _, _ := s.classifyName(clientIP, clientID, target, doh)
 		return ok
 	}
 	return chainBlocked(m, classify)
@@ -1437,7 +1441,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// Check global blocklist first (applied to all clients). A per-client
 	// allowlist always wins: a domain the client's policy whitelists is never
 	// blocked by the global blocklist (or any policy block list).
-	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(domain) && !allowed {
+	if s.cfg.Blocklist != nil && s.blocklistApplies(clientIP, clientID, proto == control.ProtoDoH) && s.cfg.Blocklist.IsBlockedNormalized(domain) && !allowed {
 		s.cnt.AddBlocked()
 		c := renderClient()
 		r := reply()
@@ -1482,7 +1486,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 			// on local records as on upstream answers. A local CNAME
 			// pointing at a blocked domain (or a local A for a blocked
 			// owner) must be blocked, not served.
-			if recResp != nil && s.isLocalBlocked(recResp, clientIP, clientID) {
+			if recResp != nil && s.isLocalBlocked(recResp, clientIP, clientID, proto == control.ProtoDoH) {
 				s.cnt.AddBlocked()
 				blockedResp := new(dns.Msg)
 				blockedResp.SetReply(req)
@@ -1494,7 +1498,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 				// so the query log shows what was actually blocked.
 				var act filter.BlockAction
 				if blocked, _, a, _, _ := inspectChain(recResp, func(t string) (bool, filter.BlockAction, string, bool) {
-					return s.classifyName(clientIP, clientID, t)
+					return s.classifyName(clientIP, clientID, t, proto == control.ProtoDoH)
 				}); blocked {
 					act = a
 				}
@@ -1595,7 +1599,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// qname to an rdata target or A/AAAA owner: one shared evaluation
 	// (see classifyName) instead of a second near-duplicate closure.
 	classifyTarget := func(target string) (bool, filter.BlockAction, string, bool) {
-		return s.classifyName(clientIP, clientID, target)
+		return s.classifyName(clientIP, clientID, target, proto == control.ProtoDoH)
 	}
 	// Fetch-scoped timeout: a stalled upstream with a large TimeoutSec must
 	// not park goroutines/FDs indefinitely. Armed only on a cache miss (see
@@ -2393,4 +2397,76 @@ func (s *Server) GroupsHash() uint64 {
 		return 0
 	}
 	return s.rec.GroupsHash()
+}
+
+// compiledBlocklistScope is a validated, normalized blocklist scope with its
+// selected group IDs pre-indexed for the query hot path.
+type compiledBlocklistScope struct {
+	hash   uint64
+	scope  control.BlocklistScope
+	groups map[string]struct{}
+}
+
+func compileBlocklistScope(scope control.BlocklistScope) *compiledBlocklistScope {
+	scope = control.NormalizeBlocklistScope(scope)
+	cs := &compiledBlocklistScope{hash: control.BlocklistScopeHash(scope), scope: scope}
+	if scope.Mode == control.BlocklistScopeGroups {
+		cs.groups = make(map[string]struct{}, len(scope.Groups))
+		for _, id := range scope.Groups {
+			cs.groups[id] = struct{}{}
+		}
+	}
+	return cs
+}
+
+// SetBlocklistScope replaces the instance's blocklist client-group scope.
+func (s *Server) SetBlocklistScope(scope control.BlocklistScope) error {
+	if err := control.ValidateBlocklistScope(scope); err != nil {
+		return err
+	}
+	s.blockScope.Store(compileBlocklistScope(scope))
+	return nil
+}
+
+// BlocklistScope returns the instance's current blocklist client-group scope.
+func (s *Server) BlocklistScope() control.BlocklistScope {
+	cs := s.blockScope.Load()
+	if cs == nil {
+		return control.NormalizeBlocklistScope(control.BlocklistScope{})
+	}
+	out := cs.scope
+	if len(cs.scope.Groups) > 0 {
+		out.Groups = append([]string(nil), cs.scope.Groups...)
+	} else {
+		out.Groups = nil
+	}
+	return out
+}
+
+// BlocklistScopeHash returns the current scope checksum for reconciliation.
+func (s *Server) BlocklistScopeHash() uint64 {
+	cs := s.blockScope.Load()
+	if cs == nil {
+		return 0
+	}
+	return cs.hash
+}
+
+// blocklistApplies reports whether the global blocklist applies to this
+// client under the current scope. A nil scope keeps the legacy all-devices
+// behavior without a group lookup.
+func (s *Server) blocklistApplies(clientIP net.IP, clientID string, doh bool) bool {
+	cs := s.blockScope.Load()
+	if cs == nil || cs.scope.Mode == control.BlocklistScopeAllDevices {
+		return true
+	}
+	if s.rec == nil {
+		return false
+	}
+	groupID := s.rec.GroupIDFor(clientIP, clientID, doh)
+	if cs.scope.Mode == control.BlocklistScopeAllGroups {
+		return groupID != ""
+	}
+	_, ok := cs.groups[groupID]
+	return ok
 }

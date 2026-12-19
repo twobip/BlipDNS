@@ -855,6 +855,21 @@ func (rs *RecordStore) GroupsHash() uint64 {
 	return rs.groupsSum
 }
 
+// GroupIDFor returns the ID of the client's effective client group (the same
+// longest-prefix/DoH-ID tie-break used for split-horizon records), or "" when
+// the client matches no group.
+func (rs *RecordStore) GroupIDFor(ip net.IP, clientID string, doh bool) string {
+	if rs == nil {
+		return ""
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	if g := rs.groupFor(ip, clientID, doh); g != nil {
+		return g.group.ID
+	}
+	return ""
+}
+
 // validateRecordEntry is control.ValidateRecordEntry: the wire type's
 // validity rule lives with the wire type so blipc can reject bad records at
 // input instead of pushing a batch blipd refuses as a whole.

@@ -115,7 +115,7 @@ func TestClassifyNameGlobalBlockRespectsLogOff(t *testing.T) {
 		}
 		srv := &Server{cfg: Config{Store: store, Blocklist: blocklist.New()}}
 		srv.cfg.Blocklist.FromDomains([]string{"chain-target.example"})
-		ok, _, src, shouldLog := srv.classifyName(net.ParseIP("10.0.0.1"), "", "chain-target.example.")
+		ok, _, src, shouldLog := srv.classifyName(net.ParseIP("10.0.0.1"), "", "chain-target.example.", false)
 		if !ok || src != "global" {
 			t.Fatalf("log=%v: blocked=%v src=%q, want true/global", logOn, ok, src)
 		}

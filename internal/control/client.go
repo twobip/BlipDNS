@@ -256,6 +256,12 @@ func (c *Client) SetBlocklist(ctx context.Context, domains, allowed []string) er
 	return c.SetBlocklistPayload(ctx, plain, gzipped)
 }
 
+// SetBlocklistScope replaces the instance's blocklist client-group scope
+// without re-uploading the blocklist domains.
+func (c *Client) SetBlocklistScope(ctx context.Context, scope BlocklistScope) error {
+	return c.do(ctx, http.MethodPut, "/api/v1/blocklist/scope", &SetBlocklistScopeRequest{Scope: scope}, nil)
+}
+
 // SetBlocklistPayload sends a pre-encoded payload (see EncodeBlocklistPayload)
 // so fan-out marshals once; gzipped first, plain retried once on a 400
 // (a well-formed gzipped push 400s only on a pre-gzip blipd, or on a
