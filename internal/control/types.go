@@ -93,6 +93,9 @@ type StatsResponse struct {
 	// them. Kept separate from RecordsHash so a new controller does not fight
 	// an older blipd over a hash it cannot reproduce.
 	GroupsHash uint64 `json:"groups_hash,omitempty"`
+	// BlocklistScopeHash is a checksum of the instance's blocklist client-group
+	// scope so the controller can detect drift and re-push it.
+	BlocklistScopeHash uint64 `json:"blocklist_scope_hash,omitempty"`
 }
 
 // ListResponse returns the default (nil ID indicates default) plus all policies.
