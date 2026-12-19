@@ -1695,8 +1695,11 @@ let blAllowPage = 0;
 function normalizeBlScope(raw) {
   const mode = raw && raw.mode ? raw.mode : "all_devices";
   if (mode === "all_devices" || mode === "all_groups") return { mode, groups: [] };
-  const groups = Array.isArray(raw && raw.groups) ? raw.groups.filter(Boolean) : [];
-  return { mode: "groups", groups };
+  if (mode === "groups") {
+    const groups = Array.isArray(raw && raw.groups) ? [...new Set(raw.groups.filter(Boolean))] : [];
+    return { mode: "groups", groups };
+  }
+  return { mode: "all_devices", groups: [] };
 }
 function renderBlScope() {
   const title = $("bl-scope-title");
@@ -1716,14 +1719,20 @@ function renderBlScope() {
   const names = new Map(blGroups.map((g) => [g.id, g.name || g.id]));
   title.textContent = ids.length ? `${ids.length} client group${ids.length === 1 ? "" : "s"}` : "No groups selected";
   sub.textContent = ids.length
-    ? ids.map((id) => names.get(id) || id).join(", ")
+    ? ids.map((id) => names.get(id) || `${id} (deleted)`).join(", ")
     : "No groups selected — every client bypasses";
+}
+function syncBlockScopeWarn() {
+  const warn = $("bl-scope-empty-warn");
+  if (warn) warn.classList.toggle("hidden", !(blScopeDraft.mode === "groups" && blScopeDraft.groups.length === 0));
 }
 function renderBlockScopeModal() {
   $("bl-scope-all-devices").checked = blScopeDraft.mode === "all_devices";
   $("bl-scope-all-groups").checked = blScopeDraft.mode === "all_groups";
   const wrap = $("bl-scope-groups");
-  wrap.innerHTML = blGroups.map((g) => {
+  const live = new Set(blGroups.map((g) => g.id));
+  const stale = blScopeDraft.mode === "groups" ? blScopeDraft.groups.filter((id) => !live.has(id)) : [];
+  const liveRows = blGroups.map((g) => {
     const on = blScopeDraft.mode === "groups" && blScopeDraft.groups.includes(g.id);
     return `<label class="resolver-row">
       <input type="checkbox" class="resolver-check" data-bl-scope-group="${esc(g.id)}" ${on ? "checked" : ""}/>
@@ -1733,6 +1742,14 @@ function renderBlockScopeModal() {
       </span>
     </label>`;
   }).join("");
+  const staleRows = stale.map((id) => `<label class="resolver-row">
+      <input type="checkbox" class="resolver-check" data-bl-scope-group="${esc(id)}" checked/>
+      <span class="resolver-text">
+        <span class="resolver-name">${esc(id)} (deleted group)</span>
+        <span class="resolver-addr">Matches no clients — uncheck or save to remove</span>
+      </span>
+    </label>`).join("");
+  wrap.innerHTML = liveRows + staleRows;
   wrap.querySelectorAll("[data-bl-scope-group]").forEach((cb) => cb.onchange = () => {
     const id = cb.dataset.blScopeGroup;
     if (cb.checked) {
@@ -1743,8 +1760,10 @@ function renderBlockScopeModal() {
     }
     $("bl-scope-all-devices").checked = false;
     $("bl-scope-all-groups").checked = false;
+    syncBlockScopeWarn();
   });
   $("bl-scope-empty").classList.toggle("hidden", blGroups.length > 0);
+  syncBlockScopeWarn();
 }
 function openBlockScopeModal() {
   blScopeDraft = { mode: blScope.mode, groups: [...(blScope.groups || [])] };

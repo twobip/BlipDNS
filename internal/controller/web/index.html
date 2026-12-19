@@ -478,7 +478,7 @@
 
         <!-- scope -->
         <div class="panel">
-          <div class="panel-head"><h3>Apply blocklists to</h3><span class="spacer"></span><span class="hint">Unselected client groups bypass the blocklist</span></div>
+          <div class="panel-head"><h3>Apply blocklists to</h3><span class="spacer"></span><span class="hint">Choose which clients the blocklist applies to</span></div>
           <div class="panel-body">
             <button type="button" class="list-select" id="bl-scope-select" style="margin-top:0">
               <span class="list-ic">
@@ -1178,6 +1178,7 @@
         <div id="bl-scope-groups"></div>
       </div>
       <div class="hint hidden" id="bl-scope-empty">No client groups defined yet. Add them on the Client Groups page.</div>
+      <div class="hint hidden" id="bl-scope-empty-warn" style="color:var(--amber)">No client groups selected — every client will bypass the blocklist.</div>
     </div>
     <div class="modal-foot">
       <span style="flex:1"></span>

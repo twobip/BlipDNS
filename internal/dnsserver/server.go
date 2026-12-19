@@ -791,18 +791,6 @@ func (s *Server) newSlowTrace() *queryTrace {
 	return &queryTrace{}
 }
 
-// chainBlockedError carries a CNAME/DNAME chain block out of the cache
-// singleflight fetch so every coalesced waiter returns the blocked response
-// instead of the poisoned upstream answer (which is never cached).
-type chainBlockedError struct {
-	target    string
-	action    filter.BlockAction
-	source    string
-	shouldLog bool
-}
-
-func (e *chainBlockedError) Error() string { return "blipd: cname target blocked: " + e.target }
-
 // responseCap is the largest response that may be sent back on this transport
 // (RFC 8659 §6.1): honor the client's advertised EDNS0 buffer size capped at
 // the DNS flag-day 1232 (floored at 512 per RFC 6891), defaulting to 1232 on
@@ -1092,7 +1080,7 @@ func (s *Server) classifyName(clientIP net.IP, clientID, target string, doh bool
 	} else {
 		action = filter.DefaultAction
 	}
-	if s.cfg.Blocklist != nil && s.blocklistApplies(clientIP, clientID, doh) && s.cfg.Blocklist.IsBlockedNormalized(bare) && !allowed {
+	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(bare) && s.blocklistApplies(clientIP, clientID, doh) && !allowed {
 		return true, s.cfg.BlockAction, "global", doLog
 	}
 	if blocked {
@@ -1441,7 +1429,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// Check global blocklist first (applied to all clients). A per-client
 	// allowlist always wins: a domain the client's policy whitelists is never
 	// blocked by the global blocklist (or any policy block list).
-	if s.cfg.Blocklist != nil && s.blocklistApplies(clientIP, clientID, proto == control.ProtoDoH) && s.cfg.Blocklist.IsBlockedNormalized(domain) && !allowed {
+	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(domain) && s.blocklistApplies(clientIP, clientID, proto == control.ProtoDoH) && !allowed {
 		s.cnt.AddBlocked()
 		c := renderClient()
 		r := reply()
@@ -1659,18 +1647,6 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		// cache+serve. Only Answer + in-bailiwick Ns are kept; Extra is
 		// dropped except OPT.
 		sanitizeBailiwick(q.Name, m)
-		// CNAME/DNAME chain inspection before the response is cached: a
-		// qname that is allowed but aliases to a blocked domain must be
-		// blocked the same way, without poisoning the cache with the
-		// upstream's alias. Also inspects Ns/Extra targets and A/AAAA
-		// owners (glue for blocked names). One walk classifies and
-		// attributes; over-long chains fail closed on the qname.
-		if blocked, target, act, src, lg := inspectChain(m, classifyTarget); blocked {
-			if target == "" {
-				return nil, &chainBlockedError{target: domain, action: "", source: "", shouldLog: false}
-			}
-			return nil, &chainBlockedError{target: target, action: act, source: src, shouldLog: lg}
-		}
 		// RFC 4035 §3.2.1: a DO=0 client only gets the DNSSEC RR type it
 		// explicitly asked for. Strip here (before DoHit caches the answer):
 		// the DO=0 cache entry stays small and no later path can leak
@@ -1703,25 +1679,6 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		tr.cached, tr.upstream, tr.resolveUs = cached, upstreamLabel, time.Since(resolveStart).Microseconds()
 	}
 	if err != nil {
-		var cbe *chainBlockedError
-		if errors.As(err, &cbe) {
-			s.cnt.AddBlocked()
-			blockedResp := new(dns.Msg)
-			blockedResp.SetReply(req)
-			blockedResp.RecursionAvailable = true
-			blockedResp.AuthenticatedData = false
-			notifyDomain := cbe.target
-			if notifyDomain == "" {
-				notifyDomain = domain
-			}
-			c := renderClient()
-			s.notifyBlock(req, blockedResp, c, notifyDomain, cbe.source, proto, start)
-			if s.logfn != nil && cbe.shouldLog {
-				s.logfn(c, notifyDomain)
-			}
-			applyBlockAction(blockedResp, q, cbe.action)
-			return blockedResp, false
-		}
 		// Caller went away (DoH disconnect, coalesced waiter gave up): not
 		// an upstream failure — SERVFAIL the (gone) caller without counting
 		// or reporting it. Mirrors upstream.isCallerCancel at the pool.
@@ -1738,21 +1695,16 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		r.AuthenticatedData = false
 		return r, false
 	}
-	// Re-inspect the chain under *this* client's policy, always. Two reasons:
-	// a cached entry may predate a policy/blocklist change, and a coalesced
-	// singleflight waiter comes back with cached=false even though the shared
-	// fetch walked the chain under the leader's policy only. Cache keys do not
-	// encode policy, so gating on cached would serve a waiter an alias its own
-	// policy blocks. Evict a poisoned entry so later queries miss and refetch.
+	// Re-inspect the chain under *this* client's policy, always. The shared
+	// singleflight fetch is client-neutral, cache keys do not encode policy,
+	// and a cached entry may predate a policy/blocklist change. Classify every
+	// response (hit, miss, or coalesced waiter) under the caller's own scope
+	// and evict a blocked entry so later queries miss and refetch.
 	var chainTarget, chainSrc string
 	var chainAct filter.BlockAction
 	var chainLg, chainHit bool
 	chainHit, chainTarget, chainAct, chainSrc, chainLg = inspectChain(out, classifyTarget)
 	if chainHit {
-		var cbe *chainBlockedError
-		if chainTarget != "" {
-			cbe = &chainBlockedError{target: chainTarget, action: chainAct, source: chainSrc, shouldLog: chainLg}
-		}
 		if s.cache != nil {
 			s.cache.Delete(key)
 		}
@@ -1765,11 +1717,11 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 		var act filter.BlockAction
 		var src string
 		var lg bool
-		if cbe != nil {
-			notifyDomain = cbe.target
-			act = cbe.action
-			src = cbe.source
-			lg = cbe.shouldLog
+		if chainTarget != "" {
+			notifyDomain = chainTarget
+			act = chainAct
+			src = chainSrc
+			lg = chainLg
 		}
 		s.notifyBlock(req, blockedResp, renderClient(), notifyDomain, src, proto, start)
 		if s.logfn != nil && lg {

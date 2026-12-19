@@ -552,6 +552,7 @@ func readScopeDenied(path string) bool {
 		"/api/blocklist/export",
 		"/api/blocklist/sources",
 		"/api/blocklist/status",
+		"/api/blocklist/scope",
 		"/api/doh-mobileconfig":
 		return true
 	}

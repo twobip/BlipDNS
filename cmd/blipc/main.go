@@ -155,6 +155,9 @@ func main() {
 	// blocking, masking the loss.
 	restoreBlocklistSettings(fleet, cfg.BlocklistSources, cfg.BlocklistDisabled, cfg.BlocklistUpdateHours)
 	fleet.SetBlocklistScopeDefault(cfg.BlocklistScope)
+	if err := control.ValidateBlocklistScope(cfg.BlocklistScope); err != nil {
+		log.Printf("blipc: blocklist_scope in config is invalid and will not be pushed until fixed in the Blocklists tab: %v", err)
+	}
 	if cfg.DefaultPolicy != nil {
 		fleet.SetDefault(cfg.DefaultPolicy)
 	}

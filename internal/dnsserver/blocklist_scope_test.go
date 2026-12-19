@@ -7,11 +7,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/twobip/BlipDNS/internal/blocklist"
 	"github.com/twobip/BlipDNS/internal/control"
+	"github.com/twobip/BlipDNS/internal/upstream"
 )
 
 func newScopeTestServer(t *testing.T) (*Server, *recUp) {
@@ -79,6 +82,10 @@ func TestBlocklistScopeModes(t *testing.T) {
 	}
 	if !blocked(askScope(srv, "ads.example.net.", kids, "", "dns")) {
 		t.Error("groups[kids]: kids should be blocked")
+	}
+	// Bypassing the global blocklist does not bypass a per-client filter policy.
+	if resp := askScope(srv, "blocked.test.", ungrouped, "", "dns"); resp.Rcode != dns.RcodeNameError {
+		t.Errorf("groups[kids]: policy-blocked name for ungrouped rcode=%d, want NXDOMAIN", resp.Rcode)
 	}
 	up.calls = 0
 	if resp := askScope(srv, "ads.example.net.", guest, "", "dns"); !forwarded(resp) || up.calls != 1 {
@@ -209,5 +216,121 @@ func TestBlocklistScopeAPIAndStats(t *testing.T) {
 	resp, _ = do(http.MethodPut, `{"scope":{"mode":"bogus"}}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("invalid scope status = %d, want 400", resp.StatusCode)
+	}
+}
+
+// A more-specific unselected group wins over a broader selected group, so its
+// client bypasses even though the broad group is in scope.
+func TestBlocklistScopeMostSpecificGroupWins(t *testing.T) {
+	srv, up := newScopeTestServer(t)
+	mustGroups(t, srv.rec, []control.ClientGroup{
+		{ID: "broad", Networks: []string{"10.0.0.0/8"}},
+		{ID: "specific", Networks: []string{"10.1.0.0/16"}},
+	})
+	broadClient := net.IPv4(10, 2, 2, 3)
+	specificClient := net.IPv4(10, 1, 2, 3)
+	if err := srv.SetBlocklistScope(control.BlocklistScope{Mode: control.BlocklistScopeGroups, Groups: []string{"broad"}}); err != nil {
+		t.Fatal(err)
+	}
+	if resp := askScope(srv, "ads.example.net.", broadClient, "", control.ProtoDNS); resp.Rcode != dns.RcodeNameError {
+		t.Errorf("broad client rcode=%d, want NXDOMAIN", resp.Rcode)
+	}
+	up.calls = 0
+	if resp := askScope(srv, "ads.example.net.", specificClient, "", control.ProtoDNS); resp.Rcode != dns.RcodeSuccess || up.calls != 1 {
+		t.Errorf("more-specific unselected client rcode=%d upstream calls=%d, want forwarded", resp.Rcode, up.calls)
+	}
+	if err := srv.SetBlocklistScope(control.BlocklistScope{Mode: control.BlocklistScopeGroups, Groups: []string{"specific"}}); err != nil {
+		t.Fatal(err)
+	}
+	if resp := askScope(srv, "ads.example.net.", specificClient, "", control.ProtoDNS); resp.Rcode != dns.RcodeNameError {
+		t.Errorf("specific client rcode=%d, want NXDOMAIN", resp.Rcode)
+	}
+	up.calls = 0
+	if resp := askScope(srv, "ads.example.net.", broadClient, "", control.ProtoDNS); resp.Rcode != dns.RcodeSuccess || up.calls != 1 {
+		t.Errorf("broad unselected client rcode=%d upstream calls=%d, want forwarded", resp.Rcode, up.calls)
+	}
+}
+
+// Deleting a selected group must not error; its former members now match no
+// group and bypass the blocklist.
+func TestBlocklistScopeDeletedGroupBypasses(t *testing.T) {
+	srv, up := newScopeTestServer(t)
+	mustGroups(t, srv.rec, []control.ClientGroup{{ID: "kids", Networks: []string{"192.168.1.0/24"}}})
+	if err := srv.SetBlocklistScope(control.BlocklistScope{Mode: control.BlocklistScopeGroups, Groups: []string{"kids"}}); err != nil {
+		t.Fatal(err)
+	}
+	ip := net.IPv4(192, 168, 1, 5)
+	if resp := askScope(srv, "ads.example.net.", ip, "", control.ProtoDNS); resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("before delete rcode=%d, want NXDOMAIN", resp.Rcode)
+	}
+	mustGroups(t, srv.rec, []control.ClientGroup{{ID: "guest", Networks: []string{"192.168.2.0/24"}}})
+	up.calls = 0
+	if resp := askScope(srv, "ads.example.net.", ip, "", control.ProtoDNS); resp.Rcode != dns.RcodeSuccess || up.calls != 1 {
+		t.Errorf("after group delete rcode=%d upstream calls=%d, want forwarded", resp.Rcode, up.calls)
+	}
+}
+
+type gateUp struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gateUp) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	g.once.Do(func() { close(g.started) })
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	m := new(dns.Msg)
+	m.SetReply(q)
+	name := q.Question[0].Name
+	m.Answer = []dns.RR{
+		&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: "ads.example.net."},
+		&dns.A{Hdr: dns.RR_Header{Name: "ads.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 9)},
+	}
+	return m, nil
+}
+
+// A shared singleflight fetch must not leak the leader's blocklist scope to a
+// coalesced waiter: the leader is in the blocking group, the waiter bypasses.
+func TestBlocklistScopeSingleflightDoesNotLeakLeader(t *testing.T) {
+	srv, _ := newScopeTestServer(t)
+	mustGroups(t, srv.rec, []control.ClientGroup{{ID: "kids", Networks: []string{"192.168.1.0/24"}}})
+	if err := srv.SetBlocklistScope(control.BlocklistScope{Mode: control.BlocklistScopeGroups, Groups: []string{"kids"}}); err != nil {
+		t.Fatal(err)
+	}
+	up := &gateUp{started: make(chan struct{}), release: make(chan struct{})}
+	srv.pool = upstream.NewPoolWithAuto(up)
+	kids := net.IPv4(192, 168, 1, 5)
+	other := net.IPv4(10, 0, 0, 5)
+
+	kidsCh := make(chan *dns.Msg, 1)
+	otherCh := make(chan *dns.Msg, 1)
+	go func() { kidsCh <- askScope(srv, "alias.lan.", kids, "", control.ProtoDNS) }()
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream fetch did not start")
+	}
+	go func() { otherCh <- askScope(srv, "alias.lan.", other, "", control.ProtoDNS) }()
+	time.Sleep(50 * time.Millisecond)
+	close(up.release)
+
+	kidsResp := <-kidsCh
+	otherResp := <-otherCh
+	if kidsResp.Rcode != dns.RcodeNameError {
+		t.Errorf("selected client rcode=%d, want NXDOMAIN", kidsResp.Rcode)
+	}
+	if otherResp.Rcode != dns.RcodeSuccess || len(otherResp.Answer) == 0 {
+		t.Errorf("bypassing waiter rcode=%d answers=%d, want allowed answer (leader scope leaked?)", otherResp.Rcode, len(otherResp.Answer))
+	}
+	// A cached answer must not let a later selected query block the bypassing client.
+	if resp := askScope(srv, "alias.lan.", kids, "", control.ProtoDNS); resp.Rcode != dns.RcodeNameError {
+		t.Errorf("later selected client rcode=%d, want NXDOMAIN", resp.Rcode)
+	}
+	if resp := askScope(srv, "alias.lan.", other, "", control.ProtoDNS); resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
+		t.Errorf("later bypassing client rcode=%d answers=%d, want allowed answer", resp.Rcode, len(resp.Answer))
 	}
 }

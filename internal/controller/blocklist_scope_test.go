@@ -186,3 +186,60 @@ func TestMaybePushBlocklistScopeBacksOffOldBlipd(t *testing.T) {
 		t.Errorf("successful push left scopeRetryAfter = %v", retry)
 	}
 }
+
+func TestBlocklistScopeInvalidSeedSkipsPush(t *testing.T) {
+	sr := &blocklistScopeRec{}
+	srv := fakeBlipdWithRec(t, "t", "", &control.HealthResponse{OK: true}, &control.StatsResponse{}, &control.ListResponse{}, nil, nil, sr)
+	defer srv.Close()
+
+	fleet := NewFleet("")
+	fleet.SetBlocklistScopeDefault(control.BlocklistScope{Mode: "bogus"})
+	inst := addReconcileInstance(t, fleet, srv.URL)
+	ctx := context.Background()
+	fleet.maybePushBlocklistScope(ctx, inst, &control.StatsResponse{BlocklistScopeHash: 0})
+	if got := sr.putCount(); got != 0 {
+		t.Fatalf("invalid startup scope was pushed %d time(s)", got)
+	}
+	// A valid UI save clears the invalid seed and pushes.
+	if _, err := fleet.SetBlocklistScope(ctx, control.BlocklistScope{Mode: control.BlocklistScopeAllGroups}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sr.snapshot(); got.Mode != control.BlocklistScopeAllGroups {
+		t.Fatalf("valid save pushed scope = %+v, want all_groups", got)
+	}
+}
+
+func TestBlocklistScopePersistFailureRollsBack(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fleet := NewFleet(filepath.Join(blocker, "blipc.yaml"))
+	fleet.SetBlocklistScopeDefault(control.BlocklistScope{Mode: control.BlocklistScopeAllDevices})
+	if _, err := fleet.SetBlocklistScope(context.Background(), control.BlocklistScope{Mode: control.BlocklistScopeAllGroups}); err == nil {
+		t.Fatal("SetBlocklistScope succeeded despite unwritable config path")
+	}
+	if got := fleet.BlocklistScope(); got.Mode != control.BlocklistScopeAllDevices {
+		t.Fatalf("failed persist left scope = %+v, want previous all_devices", got)
+	}
+}
+
+func TestBlocklistScopeDefaultOmittedFromConfig(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "blipc.yaml")
+	fleet := NewFleet(cfgPath)
+	fleet.SetBlocklistScopeDefault(control.BlocklistScope{})
+	if err := fleet.persist("test"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]interface{}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg["blocklist_scope"]; ok {
+		t.Fatalf("default scope was persisted into controller.yaml: %s", raw)
+	}
+}

@@ -123,52 +123,53 @@ func (o *InstanceOverride) IsEmpty() bool {
 
 // Fleet holds all instances, the event bus, and the global blocklist.
 type Fleet struct {
-	mu                sync.RWMutex
-	instances         map[string]*Instance
-	bus               *Bus
-	saveMu            sync.Mutex    // serializes saveConfig (atomic tmp+rename)
-	allowGen          atomic.Uint64 // bumps on manual allow edits; gates syncAllowed
-	allowSyncedGen    atomic.Uint64 // last allowGen mirrored into blocklist
-	now               func() time.Time
-	queryLog          *QueryLogStore       // persistent query log
-	blocklistDB       *BlocklistStore      // persisted copy of the merged blocklist
-	blocklist         *blocklist.Blocklist // global DNS blocklist
-	blocklistSources  []string             // Pi-hole style source URLs (AdBlock Plus / hosts)
-	blocklistDisabled map[string]bool      // source URLs the operator has disabled (skipped on import)
-	blMu              sync.Mutex           // guards blocklist status + import job
-	blRunning         bool
-	blGen             int
-	blCancel          context.CancelFunc
-	blStatus          BlocklistStatus
-	blLastStart       time.Time
-	blLoading         atomic.Bool                  // true while the startup cache load is in flight
-	sourceStats       []SourceStat                 // per-source download stats, refreshed on import
-	importLog         []string                     // recent import output lines (capped ring buffer)
-	manualDomains     map[string]struct{}          // hand-added domains, kept apart from sources
-	manualAllowed     map[string]struct{}          // hand-added whitelist domains
-	sourceAllowed     map[string]struct{}          // source-declared $denyallow= exceptions (adsb.lol, ...)
-	autoUpdateHours   int                          // hours between automatic refreshes; 0 = manual only
-	configPath        string                       // path to controller config YAML (for persisting tokens)
-	defaultPolicy     *control.Policy              // fleet-wide default policy (source of truth)
-	overrides         map[string]*InstanceOverride // per-instance partial configs (diff vs default)
-	dohHTTPAddr       string                       // fleet-wide plain-HTTP DoH address ("", off)
-	rateLimitQPS      int                          // fleet-wide DNS per-client QPS limit (0 = disabled; startup seeds the blipd stock default when unset)
-	dnssec            bool                         // fleet-wide delegated DNSSEC switch (validation is delegated to trusted upstreams)
-	allowedNetworks   []string                     // fleet-wide recursion ACL (nil/empty = no fleet opinion; never pushed)
-	openRecursionAck  bool                         // explicit operator ack: allow pushing an empty ACL (open resolver)
-	cacheSize         int                          // fleet-wide max cached responses (0 = bounded default)
-	cacheConfigured   bool                         // true once the operator explicitly set a fleet-wide cache value
-	upstreamServers   []upstream.UpstreamServer    // fleet-wide default upstream pool
-	upstreamRoutes    []upstream.UpstreamRoute     // fleet-wide default upstream routes
-	upstreamBootstrap []upstream.UpstreamServer    // fleet-wide bootstrap DNS servers for resolving DoH hostnames
-	probeBootMu       sync.Mutex                   // guards probeBoot below
-	probeBootKey      string                       // fleet bootstrap spec the cached probe resolver was built from
-	probeBoot         upstream.Resolver            // reused probe bootstrap resolver: keeps its DoH keep-alive conns across Test clicks
-	qlRetentionHours  int                          // how long query log entries are kept (0 = 24h default)
-	trustedProxies    []string                     // reverse-proxy CIDRs/IPs trusted for X-Forwarded-* (controller-local)
-	records           []control.RecordEntry        // fleet-wide local DNS records
-	clientGroups      []control.ClientGroup        // per-client-group local DNS records (split-horizon views)
-	blocklistScope    control.BlocklistScope       // which clients the global blocklist applies to
+	mu                    sync.RWMutex
+	instances             map[string]*Instance
+	bus                   *Bus
+	saveMu                sync.Mutex    // serializes saveConfig (atomic tmp+rename)
+	allowGen              atomic.Uint64 // bumps on manual allow edits; gates syncAllowed
+	allowSyncedGen        atomic.Uint64 // last allowGen mirrored into blocklist
+	now                   func() time.Time
+	queryLog              *QueryLogStore       // persistent query log
+	blocklistDB           *BlocklistStore      // persisted copy of the merged blocklist
+	blocklist             *blocklist.Blocklist // global DNS blocklist
+	blocklistSources      []string             // Pi-hole style source URLs (AdBlock Plus / hosts)
+	blocklistDisabled     map[string]bool      // source URLs the operator has disabled (skipped on import)
+	blMu                  sync.Mutex           // guards blocklist status + import job
+	blRunning             bool
+	blGen                 int
+	blCancel              context.CancelFunc
+	blStatus              BlocklistStatus
+	blLastStart           time.Time
+	blLoading             atomic.Bool                  // true while the startup cache load is in flight
+	sourceStats           []SourceStat                 // per-source download stats, refreshed on import
+	importLog             []string                     // recent import output lines (capped ring buffer)
+	manualDomains         map[string]struct{}          // hand-added domains, kept apart from sources
+	manualAllowed         map[string]struct{}          // hand-added whitelist domains
+	sourceAllowed         map[string]struct{}          // source-declared $denyallow= exceptions (adsb.lol, ...)
+	autoUpdateHours       int                          // hours between automatic refreshes; 0 = manual only
+	configPath            string                       // path to controller config YAML (for persisting tokens)
+	defaultPolicy         *control.Policy              // fleet-wide default policy (source of truth)
+	overrides             map[string]*InstanceOverride // per-instance partial configs (diff vs default)
+	dohHTTPAddr           string                       // fleet-wide plain-HTTP DoH address ("", off)
+	rateLimitQPS          int                          // fleet-wide DNS per-client QPS limit (0 = disabled; startup seeds the blipd stock default when unset)
+	dnssec                bool                         // fleet-wide delegated DNSSEC switch (validation is delegated to trusted upstreams)
+	allowedNetworks       []string                     // fleet-wide recursion ACL (nil/empty = no fleet opinion; never pushed)
+	openRecursionAck      bool                         // explicit operator ack: allow pushing an empty ACL (open resolver)
+	cacheSize             int                          // fleet-wide max cached responses (0 = bounded default)
+	cacheConfigured       bool                         // true once the operator explicitly set a fleet-wide cache value
+	upstreamServers       []upstream.UpstreamServer    // fleet-wide default upstream pool
+	upstreamRoutes        []upstream.UpstreamRoute     // fleet-wide default upstream routes
+	upstreamBootstrap     []upstream.UpstreamServer    // fleet-wide bootstrap DNS servers for resolving DoH hostnames
+	probeBootMu           sync.Mutex                   // guards probeBoot below
+	probeBootKey          string                       // fleet bootstrap spec the cached probe resolver was built from
+	probeBoot             upstream.Resolver            // reused probe bootstrap resolver: keeps its DoH keep-alive conns across Test clicks
+	qlRetentionHours      int                          // how long query log entries are kept (0 = 24h default)
+	trustedProxies        []string                     // reverse-proxy CIDRs/IPs trusted for X-Forwarded-* (controller-local)
+	records               []control.RecordEntry        // fleet-wide local DNS records
+	clientGroups          []control.ClientGroup        // per-client-group local DNS records (split-horizon views)
+	blocklistScope        control.BlocklistScope       // which clients the global blocklist applies to
+	blocklistScopeInvalid bool                         // loaded scope failed validation; do not push until fixed
 	// clientGroupsInvalid marks a loaded set that failed validation. The set
 	// is kept in memory and on disk (so a typo is recoverable) but nothing
 	// pushes it until a valid UI save replaces it.
@@ -2645,12 +2646,21 @@ func (f *Fleet) BlocklistScope() control.BlocklistScope {
 }
 
 // SetBlocklistScopeDefault records the scope at startup without persisting or
-// distributing it (the poll reconciler pushes it to instances).
+// distributing it (the poll reconciler pushes it to instances). An invalid
+// value is kept (so a typo is recoverable) but not pushed until a valid save.
 func (f *Fleet) SetBlocklistScopeDefault(scope control.BlocklistScope) {
 	scope = control.NormalizeBlocklistScope(scope)
+	invalid := control.ValidateBlocklistScope(scope) != nil
 	f.mu.Lock()
 	f.blocklistScope = scope
+	f.blocklistScopeInvalid = invalid
 	f.mu.Unlock()
+}
+
+func (f *Fleet) blocklistScopeUnpushable() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.blocklistScopeInvalid
 }
 
 func (f *Fleet) blocklistScopeHash() uint64 {
@@ -2661,25 +2671,40 @@ func (f *Fleet) blocklistScopeHash() uint64 {
 }
 
 // SetBlocklistScope records the fleet-wide scope, persists it, and pushes it
-// to every adopted instance.
+// to every adopted instance. A failed persist rolls the in-memory value back
+// so the reconciler does not push a change the UI reported as failed.
 func (f *Fleet) SetBlocklistScope(ctx context.Context, scope control.BlocklistScope) (map[string]string, error) {
 	scope = control.NormalizeBlocklistScope(scope)
 	if err := control.ValidateBlocklistScope(scope); err != nil {
 		return nil, err
 	}
 	f.mu.Lock()
+	prev, prevInvalid := f.blocklistScope, f.blocklistScopeInvalid
 	f.blocklistScope = scope
+	f.blocklistScopeInvalid = false
 	f.mu.Unlock()
 	if err := f.persist("blocklist scope"); err != nil {
+		f.mu.Lock()
+		f.blocklistScope, f.blocklistScopeInvalid = prev, prevInvalid
+		f.mu.Unlock()
 		return nil, err
 	}
 	return f.pushBlocklistScope(ctx), nil
 }
 
 func (f *Fleet) pushBlocklistScope(ctx context.Context) map[string]string {
+	if f.blocklistScopeUnpushable() {
+		return map[string]string{}
+	}
 	want := f.BlocklistScope()
 	return f.fanOut(ctx, func(ictx context.Context, i *Instance) string {
 		if err := i.ctl().SetBlocklistScope(ictx, want); err != nil {
+			var se *control.StatusError
+			if errors.As(err, &se) && se.Status == 404 {
+				i.mu.Lock()
+				i.scopeRetryAfter = f.now().Add(5 * time.Minute)
+				i.mu.Unlock()
+			}
 			return err.Error()
 		}
 		i.mu.Lock()
@@ -2693,6 +2718,9 @@ func (f *Fleet) pushBlocklistScope(ctx context.Context) map[string]string {
 // reported hash differs (e.g. after a restart). A 404 from an older blipd is
 // backed off so the poll loop does not retry it every tick.
 func (f *Fleet) maybePushBlocklistScope(ctx context.Context, i *Instance, reported *control.StatsResponse) {
+	if f.blocklistScopeUnpushable() {
+		return
+	}
 	wantHash := f.blocklistScopeHash()
 	repHash := uint64(0)
 	if reported != nil {
@@ -4296,6 +4324,11 @@ func (f *Fleet) saveConfig() error {
 		blocklistScope.Groups = append([]string(nil), blocklistScope.Groups...)
 	} else {
 		blocklistScope.Groups = nil
+	}
+	// Omit the default all-devices scope from YAML so older controllers with
+	// strict YAML decoding can still start after a downgrade.
+	if blocklistScope.Mode == control.BlocklistScopeAllDevices && len(blocklistScope.Groups) == 0 {
+		blocklistScope = control.BlocklistScope{}
 	}
 	ha := f.haCluster
 	relChannel := f.releaseChannel
