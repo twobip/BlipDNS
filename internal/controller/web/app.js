@@ -1684,19 +1684,137 @@ async function saveRename() {
 let polCache = {};
 let blSources = [];
 let blDisabled = new Set();
+let blScope = { mode: "all_devices", groups: [] };
+let blGroups = [];
+let blScopeDraft = { mode: "all_devices", groups: [] };
 let blStatus = { running: false, domains: 0 };
 let blStatusTimer = null;
 const BL_PAGE_SIZE = 100;
 let blPage = 0;
 let blAllowPage = 0;
+function normalizeBlScope(raw) {
+  const mode = raw && raw.mode ? raw.mode : "all_devices";
+  if (mode === "all_devices" || mode === "all_groups") return { mode, groups: [] };
+  const groups = Array.isArray(raw && raw.groups) ? raw.groups.filter(Boolean) : [];
+  return { mode: "groups", groups };
+}
+function renderBlScope() {
+  const title = $("bl-scope-title");
+  const sub = $("bl-scope-sub");
+  if (!title || !sub) return;
+  if (blScope.mode === "all_devices") {
+    title.textContent = "All devices";
+    sub.textContent = "Every client is filtered by the blocklist";
+    return;
+  }
+  if (blScope.mode === "all_groups") {
+    title.textContent = "All client groups";
+    sub.textContent = "Only clients in a client group are filtered; ungrouped clients bypass";
+    return;
+  }
+  const ids = blScope.groups || [];
+  const names = new Map(blGroups.map((g) => [g.id, g.name || g.id]));
+  title.textContent = ids.length ? `${ids.length} client group${ids.length === 1 ? "" : "s"}` : "No groups selected";
+  sub.textContent = ids.length
+    ? ids.map((id) => names.get(id) || id).join(", ")
+    : "No groups selected — every client bypasses";
+}
+function renderBlockScopeModal() {
+  $("bl-scope-all-devices").checked = blScopeDraft.mode === "all_devices";
+  $("bl-scope-all-groups").checked = blScopeDraft.mode === "all_groups";
+  const wrap = $("bl-scope-groups");
+  wrap.innerHTML = blGroups.map((g) => {
+    const on = blScopeDraft.mode === "groups" && blScopeDraft.groups.includes(g.id);
+    return `<label class="resolver-row">
+      <input type="checkbox" class="resolver-check" data-bl-scope-group="${esc(g.id)}" ${on ? "checked" : ""}/>
+      <span class="resolver-text">
+        <span class="resolver-name">${esc(g.name || g.id)}</span>
+        <span class="resolver-addr">${esc(g.id)}</span>
+      </span>
+    </label>`;
+  }).join("");
+  wrap.querySelectorAll("[data-bl-scope-group]").forEach((cb) => cb.onchange = () => {
+    const id = cb.dataset.blScopeGroup;
+    if (cb.checked) {
+      if (blScopeDraft.mode !== "groups") blScopeDraft = { mode: "groups", groups: [] };
+      if (!blScopeDraft.groups.includes(id)) blScopeDraft.groups.push(id);
+    } else if (blScopeDraft.mode === "groups") {
+      blScopeDraft.groups = blScopeDraft.groups.filter((g) => g !== id);
+    }
+    $("bl-scope-all-devices").checked = false;
+    $("bl-scope-all-groups").checked = false;
+  });
+  $("bl-scope-empty").classList.toggle("hidden", blGroups.length > 0);
+}
+function openBlockScopeModal() {
+  blScopeDraft = { mode: blScope.mode, groups: [...(blScope.groups || [])] };
+  renderBlockScopeModal();
+  show("modal-block-scope");
+  setTimeout(() => $("bl-scope-all-devices").focus(), 30);
+}
+$("bl-scope-all-devices").onchange = (e) => {
+  if (e.target.checked) blScopeDraft = { mode: "all_devices", groups: [] };
+  else if (blScopeDraft.mode === "all_devices") blScopeDraft = { mode: "groups", groups: [] };
+  renderBlockScopeModal();
+};
+$("bl-scope-all-groups").onchange = (e) => {
+  if (e.target.checked) blScopeDraft = { mode: "all_groups", groups: [] };
+  else if (blScopeDraft.mode === "all_groups") blScopeDraft = { mode: "groups", groups: [] };
+  renderBlockScopeModal();
+};
+async function saveBlockScope() {
+  const btn = $("bl-scope-save");
+  if (btn.disabled) return;
+  const scope = blScopeDraft.mode === "groups"
+    ? { mode: "groups", groups: [...new Set(blScopeDraft.groups)] }
+    : { mode: blScopeDraft.mode, groups: [] };
+  btn.disabled = true;
+  try {
+    const r = await API("/api/blocklist/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scope }) });
+    const d = await r.json();
+    blScope = scope;
+    renderBlScope();
+    hide("modal-block-scope");
+    const applied = d.applied || {};
+    const ids = Object.keys(applied);
+    const ok = ids.filter((k) => applied[k] === "ok").length;
+    const failed = ids.filter((k) => applied[k] !== "ok");
+    toast(ids.length
+      ? `blocklist scope saved · pushed to ${ok}/${ids.length} instance${ids.length > 1 ? "s" : ""}` + (failed.length ? ` · errors: ${failed.map((k) => k + ": " + applied[k]).join(", ")}` : "")
+      : "blocklist scope saved · no instance to push to yet", failed.length ? "err" : "ok");
+  } catch (e) {
+    toast("save scope failed: " + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("bl-scope-select").onclick = openBlockScopeModal;
+$("bl-scope-save").onclick = saveBlockScope;
+$("modal-block-scope").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { hide("modal-block-scope"); $("bl-scope-select").focus(); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("modal-block-scope").classList.contains("hidden")) {
+    hide("modal-block-scope");
+    $("bl-scope-select").focus();
+  }
+});
 async function loadBlocklist() {
   try {
-    const r = await API("/api/blocklist?limit=2000");
+    const [r, gr] = await Promise.all([
+      API("/api/blocklist?limit=2000"),
+      API("/api/client-groups").catch(() => null),
+    ]);
     const d = await r.json();
+    if (gr && gr.ok) {
+      const gd = await gr.json();
+      blGroups = (gd.groups || []).map((g) => ({ id: g.id, name: g.name || g.id }));
+    }
     blDomains = d.domains || [];
     blAllowed = d.allowed || [];
     if (Array.isArray(d.sources)) blSources = d.sources.slice();
     if (d.status) blStatus = d.status;
+    blScope = normalizeBlScope(d.scope);
     blDisabled = new Set((d.status && d.status.disabled) || []);
     blSourceStats = (d.status && d.status.source_stats) || [];
     blAutoHours = (d.status && d.status.auto_update_hours) || 0;
@@ -1705,6 +1823,7 @@ async function loadBlocklist() {
     renderAllowList();
     renderSources();
     renderBlStatus();
+    renderBlScope();
     if (blStatus.running) startBlStatusPoll();
   } catch (e) {}
 }

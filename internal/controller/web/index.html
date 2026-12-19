@@ -476,6 +476,23 @@
           </div>
         </div>
 
+        <!-- scope -->
+        <div class="panel">
+          <div class="panel-head"><h3>Apply blocklists to</h3><span class="spacer"></span><span class="hint">Unselected client groups bypass the blocklist</span></div>
+          <div class="panel-body">
+            <button type="button" class="list-select" id="bl-scope-select" style="margin-top:0">
+              <span class="list-ic">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              </span>
+              <span class="grow" style="text-align:left;min-width:0">
+                <span class="list-title" id="bl-scope-title">All devices</span>
+                <span class="list-sub" id="bl-scope-sub">Every client is filtered by the blocklist</span>
+              </span>
+              <span class="list-chev">&rsaquo;</span>
+            </button>
+          </div>
+        </div>
+
         <!-- sources -->
         <div class="panel">
           <div class="panel-head"><h3>Sources</h3><span class="spacer"></span><span class="badge accent" id="bl-src-count">0</span></div>
@@ -1133,6 +1150,39 @@
       <span style="flex:1"></span>
       <button class="btn" data-close="modal-resolvers">Cancel</button>
       <button class="btn btn-primary" id="resolver-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ BLOCKLIST SCOPE PICKER ============ -->
+<div class="overlay hidden" id="modal-block-scope" role="dialog" aria-modal="true" aria-labelledby="block-scope-modal-title">
+  <div class="modal resolver-modal">
+    <div class="modal-head"><h3 id="block-scope-modal-title">Apply blocklists to</h3><button class="icon-btn x" data-close="modal-block-scope">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <div class="modal-body">
+      <div class="resolver-list">
+        <label class="resolver-row">
+          <input type="checkbox" class="resolver-check" id="bl-scope-all-devices"/>
+          <span class="resolver-text">
+            <span class="resolver-name">All devices</span>
+            <span class="resolver-addr">Every client, including ungrouped devices</span>
+          </span>
+        </label>
+        <label class="resolver-row">
+          <input type="checkbox" class="resolver-check" id="bl-scope-all-groups"/>
+          <span class="resolver-text">
+            <span class="resolver-name">All client groups</span>
+            <span class="resolver-addr">Clients in any client group; ungrouped devices bypass</span>
+          </span>
+        </label>
+        <div id="bl-scope-groups"></div>
+      </div>
+      <div class="hint hidden" id="bl-scope-empty">No client groups defined yet. Add them on the Client Groups page.</div>
+    </div>
+    <div class="modal-foot">
+      <span style="flex:1"></span>
+      <button class="btn" data-close="modal-block-scope">Cancel</button>
+      <button class="btn btn-primary" id="bl-scope-save">Save</button>
     </div>
   </div>
 </div>
