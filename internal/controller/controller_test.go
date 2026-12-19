@@ -239,6 +239,57 @@ func (r *groupsRec) callCount() int {
 	return len(r.calls)
 }
 
+// blocklistScopeRec records every blocklist-scope push to a fake blipd and
+// reports the current scope's hash from /api/v1/stats for reconciliation.
+type blocklistScopeRec struct {
+	mu          sync.Mutex
+	scope       control.BlocklistScope
+	calls       []control.BlocklistScope
+	puts        int
+	unsupported bool
+}
+
+func copyScope(scope control.BlocklistScope) control.BlocklistScope {
+	out := scope
+	if len(scope.Groups) > 0 {
+		out.Groups = append([]string(nil), scope.Groups...)
+	} else {
+		out.Groups = nil
+	}
+	return out
+}
+
+func (r *blocklistScopeRec) applied(scope control.BlocklistScope) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scope = copyScope(scope)
+	r.calls = append(r.calls, copyScope(scope))
+}
+
+func (r *blocklistScopeRec) snapshot() control.BlocklistScope {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return copyScope(r.scope)
+}
+
+func (r *blocklistScopeRec) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
+func (r *blocklistScopeRec) putCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.puts
+}
+
+func (r *blocklistScopeRec) hash() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return control.BlocklistScopeHash(r.scope)
+}
+
 // cacheRec records every cache size pushed to a fake blipd, reports the
 // current value back from /api/v1/stats (for reconcile), and mirrors what an
 // explicit purge would drop (fixed, so it is immune to reconcile pushes
@@ -312,6 +363,7 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 	var cache *cacheRec
 	var recCtrl *recRec
 	var groupsCtrl *groupsRec
+	var scopeCtrl *blocklistScopeRec
 	var acl *aclRec
 	var gate *policyGate
 	var dnssec *dnssecRec
@@ -329,6 +381,8 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 			recCtrl = rv
 		case *groupsRec:
 			groupsCtrl = rv
+		case *blocklistScopeRec:
+			scopeCtrl = rv
 		case *dnssecRec:
 			dnssec = rv
 		}
@@ -375,6 +429,9 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 		}
 		if groupsCtrl != nil {
 			st.GroupsHash = control.ClientGroupsHash(groupsCtrl.snapshot())
+		}
+		if scopeCtrl != nil {
+			st.BlocklistScopeHash = scopeCtrl.hash()
 		}
 		if acl != nil {
 			st.AllowedNetworks = acl.current()
@@ -631,6 +688,46 @@ func fakeBlipdWithRec(t *testing.T, token, claimCode string, health *control.Hea
 		case http.MethodDelete:
 			if groupsCtrl != nil {
 				groupsCtrl.applied(nil)
+			}
+			writeJSONH(w, map[string]bool{"ok": true})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/api/v1/blocklist/scope", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			var current control.BlocklistScope
+			if scopeCtrl != nil {
+				current = scopeCtrl.snapshot()
+			}
+			writeJSONH(w, current)
+		case http.MethodPut, http.MethodPost:
+			if scopeCtrl != nil {
+				scopeCtrl.mu.Lock()
+				scopeCtrl.puts++
+				unsupported := scopeCtrl.unsupported
+				scopeCtrl.mu.Unlock()
+				if unsupported {
+					http.NotFound(w, r)
+					return
+				}
+			}
+			var req control.SetBlocklistScopeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := control.ValidateBlocklistScope(req.Scope); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if scopeCtrl != nil {
+				scopeCtrl.applied(req.Scope)
 			}
 			writeJSONH(w, map[string]bool{"ok": true})
 		default:

@@ -168,6 +168,7 @@ type Fleet struct {
 	trustedProxies    []string                     // reverse-proxy CIDRs/IPs trusted for X-Forwarded-* (controller-local)
 	records           []control.RecordEntry        // fleet-wide local DNS records
 	clientGroups      []control.ClientGroup        // per-client-group local DNS records (split-horizon views)
+	blocklistScope    control.BlocklistScope       // which clients the global blocklist applies to
 	// clientGroupsInvalid marks a loaded set that failed validation. The set
 	// is kept in memory and on disk (so a typo is recoverable) but nothing
 	// pushes it until a valid UI save replaces it.
@@ -2630,6 +2631,105 @@ func (f *Fleet) pushConfigs(ctx context.Context) map[string]string {
 	})
 }
 
+// BlocklistScope returns a copy of the fleet-wide blocklist client-group scope.
+func (f *Fleet) BlocklistScope() control.BlocklistScope {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := f.blocklistScope
+	if len(out.Groups) > 0 {
+		out.Groups = append([]string(nil), out.Groups...)
+	} else {
+		out.Groups = nil
+	}
+	return out
+}
+
+// SetBlocklistScopeDefault records the scope at startup without persisting or
+// distributing it (the poll reconciler pushes it to instances).
+func (f *Fleet) SetBlocklistScopeDefault(scope control.BlocklistScope) {
+	scope = control.NormalizeBlocklistScope(scope)
+	f.mu.Lock()
+	f.blocklistScope = scope
+	f.mu.Unlock()
+}
+
+func (f *Fleet) blocklistScopeHash() uint64 {
+	f.mu.RLock()
+	scope := f.blocklistScope
+	f.mu.RUnlock()
+	return control.BlocklistScopeHash(scope)
+}
+
+// SetBlocklistScope records the fleet-wide scope, persists it, and pushes it
+// to every adopted instance.
+func (f *Fleet) SetBlocklistScope(ctx context.Context, scope control.BlocklistScope) (map[string]string, error) {
+	scope = control.NormalizeBlocklistScope(scope)
+	if err := control.ValidateBlocklistScope(scope); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.blocklistScope = scope
+	f.mu.Unlock()
+	if err := f.persist("blocklist scope"); err != nil {
+		return nil, err
+	}
+	return f.pushBlocklistScope(ctx), nil
+}
+
+func (f *Fleet) pushBlocklistScope(ctx context.Context) map[string]string {
+	want := f.BlocklistScope()
+	return f.fanOut(ctx, func(ictx context.Context, i *Instance) string {
+		if err := i.ctl().SetBlocklistScope(ictx, want); err != nil {
+			return err.Error()
+		}
+		i.mu.Lock()
+		i.scopeRetryAfter = time.Time{}
+		i.mu.Unlock()
+		return "ok"
+	})
+}
+
+// maybePushBlocklistScope converges an instance's blocklist scope when its
+// reported hash differs (e.g. after a restart). A 404 from an older blipd is
+// backed off so the poll loop does not retry it every tick.
+func (f *Fleet) maybePushBlocklistScope(ctx context.Context, i *Instance, reported *control.StatsResponse) {
+	wantHash := f.blocklistScopeHash()
+	repHash := uint64(0)
+	if reported != nil {
+		repHash = reported.BlocklistScopeHash
+	}
+	if repHash != 0 {
+		// A node reporting a scope hash proves the endpoint exists, so a
+		// stale 404 window must not delay a real update.
+		i.mu.Lock()
+		i.scopeRetryAfter = time.Time{}
+		i.mu.Unlock()
+	}
+	if repHash == wantHash || !i.hasToken() {
+		return
+	}
+	now := f.now()
+	i.mu.RLock()
+	retryAfter := i.scopeRetryAfter
+	i.mu.RUnlock()
+	if now.Before(retryAfter) {
+		return
+	}
+	if err := i.ctl().SetBlocklistScope(ctx, f.BlocklistScope()); err != nil {
+		var se *control.StatusError
+		if errors.As(err, &se) && se.Status == 404 {
+			i.mu.Lock()
+			i.scopeRetryAfter = now.Add(5 * time.Minute)
+			i.mu.Unlock()
+		}
+		log.Printf("blipc: reconcile blocklist scope for %q: %q", i.id(), err)
+		return
+	}
+	i.mu.Lock()
+	i.scopeRetryAfter = time.Time{}
+	i.mu.Unlock()
+}
+
 // pushInstance sends one instance's effective config to it. Used when a
 // per-instance override is saved. Returns a single-entry result map. The DoH
 // address is always pushed (it can override even with no policy set); the
@@ -2869,6 +2969,7 @@ func (f *Fleet) Adopt(ctx context.Context, id, code string) error {
 		// Newly adopted instance: hand it the fleet config and blocklist.
 		f.maybePushConfig(context.Background(), inst, nil)
 		f.maybePushBlocklist(context.Background(), inst, nil)
+		f.maybePushBlocklistScope(context.Background(), inst, nil)
 	}
 	f.bus.Publish(Event{InstanceID: id, Instance: inst.label(), Type: "status", At: f.now(), Msg: "adopted"})
 	return nil
@@ -4137,17 +4238,18 @@ func (f *Fleet) saveConfig() error {
 		// F-18: pointer + omitempty so an explicit `cache_size: 0`
 		// (unlimited) round-trips, while an unconfigured fleet omits the
 		// field instead of persisting a misleading zero.
-		CacheSize              *int                  `yaml:"cache_size,omitempty"`
-		QueryLogRetentionHours int                   `yaml:"query_log_retention_hours"`
-		TrustedProxies         []string              `yaml:"trusted_proxies"`
-		BlocklistSources       []string              `yaml:"blocklist_sources"`
-		BlocklistDisabled      []string              `yaml:"blocklist_disabled"`
-		BlocklistUpdateHours   int                   `yaml:"blocklist_update_hours"`
-		Instances              []InstanceConfig      `yaml:"instances"`
-		Records                []control.RecordEntry `yaml:"records"`
-		ClientGroups           []control.ClientGroup `yaml:"client_groups"`
-		HACluster              control.HACluster     `yaml:"high_availability"`
-		ReleaseChannel         string                `yaml:"release_channel"`
+		CacheSize              *int                   `yaml:"cache_size,omitempty"`
+		QueryLogRetentionHours int                    `yaml:"query_log_retention_hours"`
+		TrustedProxies         []string               `yaml:"trusted_proxies"`
+		BlocklistSources       []string               `yaml:"blocklist_sources"`
+		BlocklistDisabled      []string               `yaml:"blocklist_disabled"`
+		BlocklistUpdateHours   int                    `yaml:"blocklist_update_hours"`
+		Instances              []InstanceConfig       `yaml:"instances"`
+		Records                []control.RecordEntry  `yaml:"records"`
+		ClientGroups           []control.ClientGroup  `yaml:"client_groups"`
+		BlocklistScope         control.BlocklistScope `yaml:"blocklist_scope,omitempty"`
+		HACluster              control.HACluster      `yaml:"high_availability"`
+		ReleaseChannel         string                 `yaml:"release_channel"`
 	}
 
 	var cfg fullConfig
@@ -4189,6 +4291,12 @@ func (f *Fleet) saveConfig() error {
 	trusted := append([]string(nil), f.trustedProxies...)
 	recs := append([]control.RecordEntry(nil), f.records...)
 	clientGroups := control.CloneClientGroups(f.clientGroups)
+	blocklistScope := f.blocklistScope
+	if len(blocklistScope.Groups) > 0 {
+		blocklistScope.Groups = append([]string(nil), blocklistScope.Groups...)
+	} else {
+		blocklistScope.Groups = nil
+	}
 	ha := f.haCluster
 	relChannel := f.releaseChannel
 	if !control.ValidUpdateChannel(relChannel) {
@@ -4232,6 +4340,7 @@ func (f *Fleet) saveConfig() error {
 	cfg.BlocklistUpdateHours = autoHours
 	cfg.Records = recs
 	cfg.ClientGroups = clientGroups
+	cfg.BlocklistScope = blocklistScope
 	cfg.HACluster = ha
 	cfg.ReleaseChannel = relChannel
 

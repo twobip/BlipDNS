@@ -68,6 +68,7 @@ type config struct {
 	Instances              []controller.InstanceConfig `yaml:"instances"`
 	Records                []control.RecordEntry       `yaml:"records"`
 	ClientGroups           []control.ClientGroup       `yaml:"client_groups"`
+	BlocklistScope         control.BlocklistScope      `yaml:"blocklist_scope,omitempty"`
 	HACluster              control.HACluster           `yaml:"high_availability"`
 	ReleaseChannel         string                      `yaml:"release_channel"`
 }
@@ -153,6 +154,7 @@ func main() {
 	// loses the sources permanently while the SQLite snapshot keeps
 	// blocking, masking the loss.
 	restoreBlocklistSettings(fleet, cfg.BlocklistSources, cfg.BlocklistDisabled, cfg.BlocklistUpdateHours)
+	fleet.SetBlocklistScopeDefault(cfg.BlocklistScope)
 	if cfg.DefaultPolicy != nil {
 		fleet.SetDefault(cfg.DefaultPolicy)
 	}

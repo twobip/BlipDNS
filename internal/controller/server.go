@@ -269,6 +269,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Blocklist (session-gated)
 	mux.HandleFunc("/api/blocklist", api(s.handleBlocklist))                   // GET list / POST add / DELETE remove
+	mux.HandleFunc("/api/blocklist/scope", api(s.handleBlocklistScope))        // GET/PUT which client groups blocklists apply to
 	mux.HandleFunc("/api/blocklist/export", api(s.handleBlocklistExport))      // GET text
 	mux.HandleFunc("/api/doh-mobileconfig", api(s.handleDoHMobileConfig))      // GET Apple .mobileconfig for DoH (host/port/client_id)
 	mux.HandleFunc("/api/blocklist/sources", api(s.handleBlocklistSources))    // PUT sources + import / GET status
@@ -2300,6 +2301,7 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 			"total":   s.fleet.Blocklist().Count(),
 			"sources": s.fleet.BlocklistSources(),
 			"status":  s.fleet.BlocklistStatus(),
+			"scope":   s.fleet.BlocklistScope(),
 		})
 	case http.MethodPost, http.MethodDelete:
 		var req struct {
@@ -2334,6 +2336,33 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, map[string]string{"ok": "removed"})
 		}
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleBlocklistScope reads or replaces the fleet-wide client-group scope
+// applied to the global blocklist.
+func (s *Server) handleBlocklistScope(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, map[string]interface{}{"scope": s.fleet.BlocklistScope()})
+	case http.MethodPut, http.MethodPost:
+		var req control.SetBlocklistScopeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := control.ValidateBlocklistScope(req.Scope); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		applied, err := s.fleet.SetBlocklistScope(r.Context(), req.Scope)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]interface{}{"ok": true, "applied": applied})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
