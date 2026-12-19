@@ -1685,7 +1685,9 @@ let polCache = {};
 let blSources = [];
 let blDisabled = new Set();
 let blScope = { mode: "all_devices", groups: [] };
+let blScopeInvalid = false;
 let blGroups = [];
+let blGroupsLoaded = false;
 let blScopeDraft = { mode: "all_devices", groups: [] };
 let blStatus = { running: false, domains: 0 };
 let blStatusTimer = null;
@@ -1705,6 +1707,11 @@ function renderBlScope() {
   const title = $("bl-scope-title");
   const sub = $("bl-scope-sub");
   if (!title || !sub) return;
+  if (blScopeInvalid) {
+    title.textContent = "Invalid scope in config";
+    sub.textContent = "Not pushed to instances until saved — choose a scope and Save";
+    return;
+  }
   if (blScope.mode === "all_devices") {
     title.textContent = "All devices";
     sub.textContent = "Every client is filtered by the blocklist";
@@ -1719,19 +1726,27 @@ function renderBlScope() {
   const names = new Map(blGroups.map((g) => [g.id, g.name || g.id]));
   title.textContent = ids.length ? `${ids.length} client group${ids.length === 1 ? "" : "s"}` : "No groups selected";
   sub.textContent = ids.length
-    ? ids.map((id) => names.get(id) || `${id} (deleted)`).join(", ")
+    ? ids.map((id) => names.get(id) || (blGroupsLoaded ? `${id} (deleted)` : id)).join(", ")
     : "No groups selected — every client bypasses";
 }
 function syncBlockScopeWarn() {
   const warn = $("bl-scope-empty-warn");
-  if (warn) warn.classList.toggle("hidden", !(blScopeDraft.mode === "groups" && blScopeDraft.groups.length === 0));
+  if (!warn) return;
+  const groupsNone = blScopeDraft.mode === "groups" && blScopeDraft.groups.length === 0;
+  const allGroupsNone = blScopeDraft.mode === "all_groups" && blGroupsLoaded && blGroups.length === 0;
+  warn.textContent = allGroupsNone
+    ? "No client groups defined — every client will bypass the blocklist."
+    : "No client groups selected — every client will bypass the blocklist.";
+  warn.classList.toggle("hidden", !(groupsNone || allGroupsNone));
 }
 function renderBlockScopeModal() {
   $("bl-scope-all-devices").checked = blScopeDraft.mode === "all_devices";
   $("bl-scope-all-groups").checked = blScopeDraft.mode === "all_groups";
   const wrap = $("bl-scope-groups");
   const live = new Set(blGroups.map((g) => g.id));
-  const stale = blScopeDraft.mode === "groups" ? blScopeDraft.groups.filter((id) => !live.has(id)) : [];
+  const stale = blGroupsLoaded && blScopeDraft.mode === "groups"
+    ? blScopeDraft.groups.filter((id) => !live.has(id))
+    : [];
   const liveRows = blGroups.map((g) => {
     const on = blScopeDraft.mode === "groups" && blScopeDraft.groups.includes(g.id);
     return `<label class="resolver-row">
@@ -1746,7 +1761,7 @@ function renderBlockScopeModal() {
       <input type="checkbox" class="resolver-check" data-bl-scope-group="${esc(id)}" checked/>
       <span class="resolver-text">
         <span class="resolver-name">${esc(id)} (deleted group)</span>
-        <span class="resolver-addr">Matches no clients — uncheck or save to remove</span>
+        <span class="resolver-addr">Matches no clients — uncheck to remove</span>
       </span>
     </label>`).join("");
   wrap.innerHTML = liveRows + staleRows;
@@ -1762,14 +1777,27 @@ function renderBlockScopeModal() {
     $("bl-scope-all-groups").checked = false;
     syncBlockScopeWarn();
   });
-  $("bl-scope-empty").classList.toggle("hidden", blGroups.length > 0);
+  const empty = $("bl-scope-empty");
+  if (empty) {
+    empty.textContent = blGroupsLoaded
+      ? "No client groups defined yet. Add them on the Client Groups page."
+      : "Could not load client groups. Refresh the page to try again.";
+    empty.classList.toggle("hidden", blGroupsLoaded && blGroups.length > 0);
+  }
   syncBlockScopeWarn();
 }
-function openBlockScopeModal() {
+async function openBlockScopeModal() {
   blScopeDraft = { mode: blScope.mode, groups: [...(blScope.groups || [])] };
   renderBlockScopeModal();
   show("modal-block-scope");
   setTimeout(() => $("bl-scope-all-devices").focus(), 30);
+  try {
+    const r = await API("/api/client-groups");
+    const d = await r.json();
+    blGroups = (d.groups || []).map((g) => ({ id: g.id, name: g.name || g.id }));
+    blGroupsLoaded = true;
+    renderBlockScopeModal();
+  } catch (e) {}
 }
 $("bl-scope-all-devices").onchange = (e) => {
   if (e.target.checked) blScopeDraft = { mode: "all_devices", groups: [] };
@@ -1792,6 +1820,7 @@ async function saveBlockScope() {
     const r = await API("/api/blocklist/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scope }) });
     const d = await r.json();
     blScope = scope;
+    blScopeInvalid = false;
     renderBlScope();
     hide("modal-block-scope");
     const applied = d.applied || {};
@@ -1812,6 +1841,9 @@ $("bl-scope-save").onclick = saveBlockScope;
 $("modal-block-scope").addEventListener("keydown", (e) => {
   if (e.key === "Escape") { hide("modal-block-scope"); $("bl-scope-select").focus(); }
 });
+$("modal-block-scope").addEventListener("click", (e) => {
+  if (e.target.closest("[data-close]")) setTimeout(() => $("bl-scope-select").focus(), 0);
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("modal-block-scope").classList.contains("hidden")) {
     hide("modal-block-scope");
@@ -1825,15 +1857,22 @@ async function loadBlocklist() {
       API("/api/client-groups").catch(() => null),
     ]);
     const d = await r.json();
+    let groupsLoaded = false;
     if (gr && gr.ok) {
-      const gd = await gr.json();
-      blGroups = (gd.groups || []).map((g) => ({ id: g.id, name: g.name || g.id }));
+      try {
+        const gd = await gr.json();
+        blGroups = (gd.groups || []).map((g) => ({ id: g.id, name: g.name || g.id }));
+        blGroupsLoaded = true;
+        groupsLoaded = true;
+      } catch (e) {}
     }
+    if (!groupsLoaded) toast("failed to load client groups", "err");
     blDomains = d.domains || [];
     blAllowed = d.allowed || [];
     if (Array.isArray(d.sources)) blSources = d.sources.slice();
     if (d.status) blStatus = d.status;
     blScope = normalizeBlScope(d.scope);
+    blScopeInvalid = !!d.scope_invalid;
     blDisabled = new Set((d.status && d.status.disabled) || []);
     blSourceStats = (d.status && d.status.source_stats) || [];
     blAutoHours = (d.status && d.status.auto_update_hours) || 0;

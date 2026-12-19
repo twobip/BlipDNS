@@ -1080,7 +1080,7 @@ func (s *Server) classifyName(clientIP net.IP, clientID, target string, doh bool
 	} else {
 		action = filter.DefaultAction
 	}
-	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(bare) && s.blocklistApplies(clientIP, clientID, doh) && !allowed {
+	if s.cfg.Blocklist != nil && !allowed && s.cfg.Blocklist.IsBlockedNormalized(bare) && s.blocklistApplies(clientIP, clientID, doh) {
 		return true, s.cfg.BlockAction, "global", doLog
 	}
 	if blocked {
@@ -1429,7 +1429,7 @@ func (s *Server) serveInner(ctx context.Context, clientIP net.IP, clientID, prot
 	// Check global blocklist first (applied to all clients). A per-client
 	// allowlist always wins: a domain the client's policy whitelists is never
 	// blocked by the global blocklist (or any policy block list).
-	if s.cfg.Blocklist != nil && s.cfg.Blocklist.IsBlockedNormalized(domain) && s.blocklistApplies(clientIP, clientID, proto == control.ProtoDoH) && !allowed {
+	if s.cfg.Blocklist != nil && !allowed && s.cfg.Blocklist.IsBlockedNormalized(domain) && s.blocklistApplies(clientIP, clientID, proto == control.ProtoDoH) {
 		s.cnt.AddBlocked()
 		c := renderClient()
 		r := reply()

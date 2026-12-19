@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,9 +275,11 @@ type gateUp struct {
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
+	calls   atomic.Int64
 }
 
 func (g *gateUp) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	g.calls.Add(1)
 	g.once.Do(func() { close(g.started) })
 	select {
 	case <-g.release:
@@ -326,11 +329,52 @@ func TestBlocklistScopeSingleflightDoesNotLeakLeader(t *testing.T) {
 	if otherResp.Rcode != dns.RcodeSuccess || len(otherResp.Answer) == 0 {
 		t.Errorf("bypassing waiter rcode=%d answers=%d, want allowed answer (leader scope leaked?)", otherResp.Rcode, len(otherResp.Answer))
 	}
+	if got := up.calls.Load(); got != 1 {
+		t.Errorf("upstream fetches = %d, want 1 (coalesced waiter must share the fetch)", got)
+	}
 	// A cached answer must not let a later selected query block the bypassing client.
 	if resp := askScope(srv, "alias.lan.", kids, "", control.ProtoDNS); resp.Rcode != dns.RcodeNameError {
 		t.Errorf("later selected client rcode=%d, want NXDOMAIN", resp.Rcode)
 	}
 	if resp := askScope(srv, "alias.lan.", other, "", control.ProtoDNS); resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
 		t.Errorf("later bypassing client rcode=%d answers=%d, want allowed answer", resp.Rcode, len(resp.Answer))
+	}
+}
+
+// Mirrored singleflight direction: the bypassing client leads and the selected
+// client coalesces onto its fetch; only the selected client is blocked.
+func TestBlocklistScopeSingleflightBypassLeaderBlocksWaiter(t *testing.T) {
+	srv, _ := newScopeTestServer(t)
+	mustGroups(t, srv.rec, []control.ClientGroup{{ID: "kids", Networks: []string{"192.168.1.0/24"}}})
+	if err := srv.SetBlocklistScope(control.BlocklistScope{Mode: control.BlocklistScopeGroups, Groups: []string{"kids"}}); err != nil {
+		t.Fatal(err)
+	}
+	up := &gateUp{started: make(chan struct{}), release: make(chan struct{})}
+	srv.pool = upstream.NewPoolWithAuto(up)
+	kids := net.IPv4(192, 168, 1, 5)
+	other := net.IPv4(10, 0, 0, 5)
+
+	otherCh := make(chan *dns.Msg, 1)
+	kidsCh := make(chan *dns.Msg, 1)
+	go func() { otherCh <- askScope(srv, "alias.lan.", other, "", control.ProtoDNS) }()
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream fetch did not start")
+	}
+	go func() { kidsCh <- askScope(srv, "alias.lan.", kids, "", control.ProtoDNS) }()
+	time.Sleep(50 * time.Millisecond)
+	close(up.release)
+
+	otherResp := <-otherCh
+	kidsResp := <-kidsCh
+	if otherResp.Rcode != dns.RcodeSuccess || len(otherResp.Answer) == 0 {
+		t.Errorf("bypassing leader rcode=%d answers=%d, want allowed answer", otherResp.Rcode, len(otherResp.Answer))
+	}
+	if kidsResp.Rcode != dns.RcodeNameError {
+		t.Errorf("selected waiter rcode=%d, want NXDOMAIN", kidsResp.Rcode)
+	}
+	if got := up.calls.Load(); got != 1 {
+		t.Errorf("upstream fetches = %d, want 1 (coalesced waiter must share the fetch)", got)
 	}
 }

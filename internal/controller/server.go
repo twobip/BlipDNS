@@ -2297,12 +2297,13 @@ func (s *Server) handleBlocklist(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, map[string]interface{}{
-			"domains": domains,
-			"allowed": allowed,
-			"total":   s.fleet.Blocklist().Count(),
-			"sources": s.fleet.BlocklistSources(),
-			"status":  s.fleet.BlocklistStatus(),
-			"scope":   s.fleet.BlocklistScope(),
+			"domains":       domains,
+			"allowed":       allowed,
+			"total":         s.fleet.Blocklist().Count(),
+			"sources":       s.fleet.BlocklistSources(),
+			"status":        s.fleet.BlocklistStatus(),
+			"scope":         s.fleet.BlocklistScope(),
+			"scope_invalid": s.fleet.BlocklistScopeInvalid(),
 		})
 	case http.MethodPost, http.MethodDelete:
 		var req struct {

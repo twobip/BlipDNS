@@ -170,6 +170,7 @@ type Fleet struct {
 	clientGroups          []control.ClientGroup        // per-client-group local DNS records (split-horizon views)
 	blocklistScope        control.BlocklistScope       // which clients the global blocklist applies to
 	blocklistScopeInvalid bool                         // loaded scope failed validation; do not push until fixed
+	scopeMu               sync.Mutex                   // serializes SetBlocklistScope (memory+persist+push)
 	// clientGroupsInvalid marks a loaded set that failed validation. The set
 	// is kept in memory and on disk (so a typo is recoverable) but nothing
 	// pushes it until a valid UI save replaces it.
@@ -2663,6 +2664,12 @@ func (f *Fleet) blocklistScopeUnpushable() bool {
 	return f.blocklistScopeInvalid
 }
 
+// BlocklistScopeInvalid reports whether the loaded scope failed validation and
+// is being skipped until a valid save replaces it.
+func (f *Fleet) BlocklistScopeInvalid() bool {
+	return f.blocklistScopeUnpushable()
+}
+
 func (f *Fleet) blocklistScopeHash() uint64 {
 	f.mu.RLock()
 	scope := f.blocklistScope
@@ -2678,10 +2685,11 @@ func (f *Fleet) SetBlocklistScope(ctx context.Context, scope control.BlocklistSc
 	if err := control.ValidateBlocklistScope(scope); err != nil {
 		return nil, err
 	}
+	f.scopeMu.Lock()
+	defer f.scopeMu.Unlock()
 	f.mu.Lock()
 	prev, prevInvalid := f.blocklistScope, f.blocklistScopeInvalid
 	f.blocklistScope = scope
-	f.blocklistScopeInvalid = false
 	f.mu.Unlock()
 	if err := f.persist("blocklist scope"); err != nil {
 		f.mu.Lock()
@@ -2689,6 +2697,9 @@ func (f *Fleet) SetBlocklistScope(ctx context.Context, scope control.BlocklistSc
 		f.mu.Unlock()
 		return nil, err
 	}
+	f.mu.Lock()
+	f.blocklistScopeInvalid = false
+	f.mu.Unlock()
 	return f.pushBlocklistScope(ctx), nil
 }
 
@@ -2732,6 +2743,11 @@ func (f *Fleet) maybePushBlocklistScope(ctx context.Context, i *Instance, report
 		i.mu.Lock()
 		i.scopeRetryAfter = time.Time{}
 		i.mu.Unlock()
+	}
+	// A legacy blipd reports 0 and already behaves like all_devices; do not
+	// retry that no-op forever on mixed-version fleets.
+	if repHash == 0 && wantHash == control.BlocklistScopeHash(control.BlocklistScope{}) {
+		return
 	}
 	if repHash == wantHash || !i.hasToken() {
 		return

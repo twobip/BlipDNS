@@ -243,3 +243,63 @@ func TestBlocklistScopeDefaultOmittedFromConfig(t *testing.T) {
 		t.Fatalf("default scope was persisted into controller.yaml: %s", raw)
 	}
 }
+
+func TestMaybePushBlocklistScopeSkipsOldBlipdForDefault(t *testing.T) {
+	sr := &blocklistScopeRec{unsupported: true}
+	srv := fakeBlipdWithRec(t, "t", "", &control.HealthResponse{OK: true}, &control.StatsResponse{}, &control.ListResponse{}, nil, nil, sr)
+	defer srv.Close()
+
+	fleet := NewFleet("")
+	fleet.SetBlocklistScopeDefault(control.BlocklistScope{})
+	inst := addReconcileInstance(t, fleet, srv.URL)
+	fleet.maybePushBlocklistScope(context.Background(), inst, &control.StatsResponse{BlocklistScopeHash: 0})
+	if got := sr.putCount(); got != 0 {
+		t.Fatalf("default scope attempted %d push(es) to a legacy blipd, want 0", got)
+	}
+}
+
+func TestPushBlocklistScopeBacksOff404OnSave(t *testing.T) {
+	sr := &blocklistScopeRec{unsupported: true}
+	srv := fakeBlipdWithRec(t, "t", "", &control.HealthResponse{OK: true}, &control.StatsResponse{}, &control.ListResponse{}, nil, nil, sr)
+	defer srv.Close()
+
+	fleet := NewFleet(filepath.Join(t.TempDir(), "blipc.yaml"))
+	inst := addReconcileInstance(t, fleet, srv.URL)
+	if _, err := fleet.SetBlocklistScope(context.Background(), control.BlocklistScope{Mode: control.BlocklistScopeAllGroups}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sr.putCount(); got != 1 {
+		t.Fatalf("save push attempts = %d, want 1", got)
+	}
+	inst.mu.RLock()
+	retry := inst.scopeRetryAfter
+	inst.mu.RUnlock()
+	if !retry.After(fleet.now()) {
+		t.Fatalf("404 on save did not arm scopeRetryAfter, got %v", retry)
+	}
+}
+
+func TestBlocklistScopeAPIReportsInvalidSeed(t *testing.T) {
+	sr := &blocklistScopeRec{}
+	srv := fakeBlipdWithRec(t, "t", "", &control.HealthResponse{OK: true}, &control.StatsResponse{}, &control.ListResponse{}, nil, nil, sr)
+	defer srv.Close()
+	fleet := NewFleet(filepath.Join(t.TempDir(), "blipc.yaml"))
+	fleet.SetBlocklistScopeDefault(control.BlocklistScope{Mode: "bogus"})
+	addReconcileInstance(t, fleet, srv.URL)
+	s := NewServer("admin", "secret", fleet, nil)
+	c := newAuthedClient(t, s)
+	resp, err := c.Get("/api/blocklist?limit=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		ScopeInvalid bool `json:"scope_invalid"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.ScopeInvalid {
+		t.Fatal("GET /api/blocklist missing scope_invalid=true for an invalid startup scope")
+	}
+}
